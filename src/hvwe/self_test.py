@@ -7,7 +7,7 @@ import json
 import numpy as np
 from hvwe import RightHemisphere, SensoryPulse, PolarUncertainty, HypothesisEvidence, __version__
 from hvwe_adapters.audio_adapter import AudioAdapter
-from hvwe_adapters.mcp_server import HVWEMCPServer
+from hvwe.mcp_server import HVWEMCPServer
 
 def run_self_tests() -> dict:
     t0 = time.perf_counter()
@@ -51,25 +51,17 @@ def run_self_tests() -> dict:
     assert res_rx["decision"]["mode"] in ("SPINAL_REFLEX", "PREVENTIVE_DODGE")
 
     # 4. Проверка JSON-RPC MCP-сервера
-    srv = HVWEMCPServer(memory_path=":memory:", vector_dim=64)
+    srv = HVWEMCPServer(memory_path=":memory:", lightweight=True)
     init_r = srv.handle_request({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
     assert init_r["result"]["serverInfo"]["version"] == __version__
-    sim_r = srv.handle_request({
+    assert init_r["result"]["serverInfo"]["name"] == "hvwe-mcp"
+    state_r = srv.handle_request({
         "jsonrpc": "2.0", "id": 2, "method": "tools/call",
-        "params": {
-            "name": "hvwe_imagine_3d",
-            "arguments": {
-                "objects": list((
-                    {"name": "table", "pos": list((0.0, 0.4, 0.0)), "size": list((1.0, 0.8, 1.0)), "static": True},
-                    {"name": "cup", "pos": list((0.42, 0.9, 0.0)), "size": list((0.1, 0.1, 0.1)), "on_top_of": "table"},
-                )),
-                "actions": list(({"do": "push", "target": "cup", "vel": list((2.0, 0.0, 0.0))},)),
-                "duration_sec": 0.5,
-            },
-        },
+        "params": {"name": "hvwe_world_state", "arguments": {"include_objects": True}},
     })
-    payload = json.loads(sim_r["result"]["content"][0]["text"])
-    assert any(e["event"] == "FELL_FROM_SUPPORT" for e in payload["events"])
+    payload = json.loads(state_r["result"]["content"][0]["text"])
+    assert "rooms" in payload and "tick" in payload
+    srv.close()
 
 
     # 5. Проверка v5.3: props, L1/L2 дистилляция + SPRT, LOD раскрытие/схлопывание и CallosumBus

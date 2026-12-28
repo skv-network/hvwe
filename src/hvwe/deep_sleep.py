@@ -439,6 +439,147 @@ def _extract_episode_structure(
     return wall_xz, floor_xz, vs, floor_y
 
 
+def _min_xz_dist_to_cameras(pts: np.ndarray, cams_xz: np.ndarray) -> np.ndarray:
+    """Per-point min Euclidean distance to a set of camera XZ samples."""
+    if len(pts) == 0:
+        return np.zeros((0,), dtype=np.float64)
+    if len(cams_xz) == 0:
+        return np.full((len(pts),), np.inf, dtype=np.float64)
+    dmin = np.full((len(pts),), np.inf, dtype=np.float64)
+    for cam in cams_xz:
+        dmin = np.minimum(dmin, np.hypot(pts[:, 0] - float(cam[0]), pts[:, 1] - float(cam[1])))
+    return dmin
+
+
+def slice_structure_for_floor_levels(
+    wall_xz: np.ndarray,
+    floor_xz: np.ndarray,
+    camera_trajectory: Optional[np.ndarray],
+    levels: Sequence[Dict[str, Any]],
+    voxel_size_m: float,
+    radius_m: float,
+) -> Dict[int, Tuple[np.ndarray, np.ndarray]]:
+    """Assign each 2D wall/floor cell to the floor whose camera frames observed it.
+
+    Multi-floor episodes currently persist a single shared ``(wall_xz, floor_xz)``
+    occupancy. Segmenting every storey against that union mixes overlapping XZ
+    layouts. This slice keeps, for each detected floor, only the cells that lie
+    near that floor's camera samples (plus orphan cells nearest to that floor).
+    """
+    from hvwe.room_topology import normalize_trajectory_txyz_yaw
+
+    wall = _clean_xz(wall_xz)
+    floor = _clean_xz(floor_xz)
+    empty = np.zeros((0, 2), dtype=np.float64)
+    lvl_ids = [int(lv["level"]) for lv in levels]
+    if not lvl_ids:
+        return {}
+    if len(lvl_ids) == 1:
+        return {lvl_ids[0]: (wall, floor)}
+
+    traj = normalize_trajectory_txyz_yaw(camera_trajectory)
+    cams_by_lvl: Dict[int, np.ndarray] = {}
+    for lv in levels:
+        lid = int(lv["level"])
+        idx = [int(i) for i in (lv.get("frame_indices") or []) if 0 <= int(i) < len(traj)]
+        cams_by_lvl[lid] = traj[np.asarray(idx, dtype=np.int64)][:, [1, 3]] if idx else empty
+
+    vs = max(0.05, float(voxel_size_m))
+    rad = max(float(radius_m), 4.0 * vs)
+    slack = max(vs, 0.25)
+
+    def _select(pts: np.ndarray) -> Dict[int, np.ndarray]:
+        if len(pts) == 0:
+            return {lid: empty.copy() for lid in lvl_ids}
+        dist_maps = {lid: _min_xz_dist_to_cameras(pts, cams_by_lvl[lid]) for lid in lvl_ids}
+        stacked = np.stack([dist_maps[lid] for lid in lvl_ids], axis=1)
+        nearest = np.min(stacked, axis=1)
+        selected: Dict[int, np.ndarray] = {}
+        for i, lid in enumerate(lvl_ids):
+            d = dist_maps[lid]
+            keep = (d <= rad) & (np.abs(d - nearest) <= 1e-9)
+            orphan = nearest > rad
+            keep = keep | (orphan & (np.abs(d - nearest) <= 1e-9))
+            selected[lid] = pts[keep]
+        return selected
+
+    wall_sel = _select(wall)
+    floor_sel = _select(floor)
+    return {lid: (wall_sel[lid], floor_sel[lid]) for lid in lvl_ids}
+
+
+def _as_xyz(points: Any) -> np.ndarray:
+    if points is None:
+        return np.zeros((0, 3), dtype=np.float64)
+    arr = np.asarray(points, dtype=np.float64)
+    if arr.size == 0:
+        return np.zeros((0, 3), dtype=np.float64)
+    arr = arr.reshape(-1, arr.shape[-1])
+    if arr.shape[1] < 3:
+        return np.zeros((0, 3), dtype=np.float64)
+    return arr[:, :3]
+
+
+def extract_xyz_structure(episode: EpisodeData) -> Tuple[np.ndarray, np.ndarray]:
+    """Return (wall_xyz, floor_xyz) when the episode carries 3D structural observations."""
+    st = episode.structure
+    wall = np.zeros((0, 3), dtype=np.float64)
+    floor = np.zeros((0, 3), dtype=np.float64)
+    if st is None:
+        return wall, floor
+    if isinstance(st, dict):
+        src = st.get("structure") if ("wall_xyz" not in st and isinstance(st.get("structure"), dict)) else st
+        wall = _as_xyz(src.get("wall_xyz"))
+        floor = _as_xyz(src.get("floor_xyz"))
+        return wall, floor
+    vs = float(getattr(st, "voxel_size", getattr(st, "voxel_size_m", 0.2)) or 0.2)
+    if hasattr(st, "_confirmed_keys"):
+        wall_keys = list(st._confirmed_keys(surface="wall")) + list(st._confirmed_keys(surface="structure"))
+        floor_keys = list(st._confirmed_keys(surface="floor"))
+        if wall_keys:
+            wall = np.asarray(wall_keys, dtype=np.float64) * vs
+        if floor_keys:
+            floor = np.asarray(floor_keys, dtype=np.float64) * vs
+        return wall, floor
+    if hasattr(st, "confirmed_voxels"):
+        wall = _as_xyz(st.confirmed_voxels(surface="wall"))
+        floor = _as_xyz(st.confirmed_voxels(surface="floor"))
+    return wall, floor
+
+
+def slice_xyz_structure_for_floor_levels(
+    wall_xyz: np.ndarray,
+    floor_xyz: np.ndarray,
+    levels: Sequence[Dict[str, Any]],
+    voxel_size_m: float,
+) -> Dict[int, Tuple[np.ndarray, np.ndarray]]:
+    """Project each floor's own 3D wall/floor observations onto a private 2D slice."""
+    vs = max(0.05, float(voxel_size_m))
+    y_means = [float(lv["y_mean"]) for lv in levels]
+    out: Dict[int, Tuple[np.ndarray, np.ndarray]] = {}
+    if not levels:
+        return out
+    gap = 1.8
+    if len(y_means) >= 2:
+        gap = max(1.2, min(abs(y_means[i + 1] - y_means[i]) for i in range(len(y_means) - 1)))
+    max_dy = max(1.2, 0.55 * gap)
+
+    def _project(pts: np.ndarray, y_mean: float) -> np.ndarray:
+        if len(pts) == 0:
+            return np.zeros((0, 2), dtype=np.float64)
+        dy = np.abs(pts[:, 1] - float(y_mean))
+        nearest = np.min(np.abs(pts[:, 1][:, None] - np.asarray(y_means, dtype=np.float64)[None, :]), axis=1)
+        keep = (dy <= max_dy) & (np.abs(dy - nearest) <= 1e-9)
+        xz = pts[keep][:, [0, 2]]
+        return _dedup_xz(_clean_xz(xz), vs)
+
+    for lv in levels:
+        lid = int(lv["level"])
+        y_mean = float(lv["y_mean"])
+        out[lid] = (_project(wall_xyz, y_mean), _project(floor_xyz, y_mean))
+    return out
+
+
 class DeepSleepConsolidator:
     """Offline multi-episode spatial & permanence consolidator backed by SQLite."""
 
@@ -1326,18 +1467,45 @@ class DeepSleepConsolidator:
                 lms_by_lvl[int(levels[best_lvl]["level"])].append(lm)
 
             rooms_by_lvl: Dict[int, List[PersistentRoom]] = {}
+            src_w = ep_w if len(ep_w) > 0 else st["wall_xz"]
+            src_f = ep_f if len(ep_f) > 0 else st["floor_xz"]
+            wall_xyz, floor_xyz = extract_xyz_structure(ep)
+            if len(floor_xyz) > 0 or len(wall_xyz) > 0:
+                floor_slices = slice_xyz_structure_for_floor_levels(wall_xyz, floor_xyz, levels, vs)
+            else:
+                floor_slices = slice_structure_for_floor_levels(
+                    src_w,
+                    src_f,
+                    ep.camera_trajectory,
+                    levels,
+                    vs,
+                    self.config.visibility_radius_m,
+                )
             for lv in levels:
                 lvl_id = int(lv["level"])
                 f_idx = lv["frame_indices"]
                 lvl_traj = ep_t[f_idx] if f_idx else None
+                w_lvl, f_lvl = floor_slices.get(lvl_id, (st["wall_xz"], st["floor_xz"]))
+                lvl_cells: set = set()
+                traj_xz = None
+                if lvl_traj is not None and len(lvl_traj) > 0:
+                    traj_xz = np.asarray(lvl_traj, dtype=np.float64)
+                    if traj_xz.ndim == 2 and traj_xz.shape[1] >= 4:
+                        traj_xz = traj_xz[:, [1, 3]]
+                    elif traj_xz.ndim == 2 and traj_xz.shape[1] >= 3:
+                        traj_xz = traj_xz[:, [0, 2]]
+                for arr in (f_lvl, traj_xz if traj_xz is not None else np.zeros((0, 2))):
+                    if arr is not None and len(arr) > 0:
+                        for r in np.rint(np.asarray(arr, dtype=np.float64).reshape(-1, 2) / vs).astype(np.int64):
+                            lvl_cells.add((int(r[0]), int(r[1])))
                 m_cnt, c_cnt, map_l, lvl_rooms = self._reconcile_rooms_for_level(
                     space_id=space_id,
                     floor_level=lvl_id,
-                    wall_xz=st["wall_xz"],
-                    floor_xz=st["floor_xz"],
+                    wall_xz=w_lvl,
+                    floor_xz=f_lvl,
                     vs=vs,
                     traj_for_seg=lvl_traj,
-                    ep_cells=ep_cells,
+                    ep_cells=lvl_cells if lvl_cells else ep_cells,
                     level_landmarks=lms_by_lvl[lvl_id],
                     ts=ts,
                 )
@@ -1519,18 +1687,33 @@ class DeepSleepConsolidator:
             and abs(float(dy)) < 1e-9
         )
 
+        new_structure = episode.structure
+        if isinstance(episode.structure, dict):
+            new_structure = dict(episode.structure)
+            if not is_identity:
+                for key in ("wall_xyz", "floor_xyz"):
+                    pts = _as_xyz(new_structure.get(key))
+                    if len(pts) == 0:
+                        continue
+                    xz = pts[:, [0, 2]] @ R.T + t_xz[None, :]
+                    new_structure[key] = np.stack([xz[:, 0], pts[:, 1] + float(dy), xz[:, 1]], axis=1)
+        elif not is_identity:
+            new_structure = None
+
         return EpisodeData(
             episode_id=episode.episode_id,
             space_id=episode.space_id,
             timestamp=episode.timestamp,
             objects=new_objs,
-            structure=episode.structure if is_identity else None,
+            structure=new_structure,
             observed_bounds=new_bounds,
             camera_trajectory=new_traj,
             wall_xz=new_wall,
             floor_xz=new_floor,
             voxel_size_m=ep_vs,
             floor_y_world=new_floor_y,
+            geometry_mode=episode.geometry_mode,
+            floor_level=episode.floor_level,
         )
 
     def _align_structural_se2(
@@ -2216,6 +2399,64 @@ class DeepSleepConsolidator:
             return True
         return False
 
+    def _load_accepted_calibration(self, geometry_mode: str, space_id: int):
+        """Return the stored hierarchical calibration, or None when nothing was accepted."""
+        from hvwe.bayesian_sleep import BayesianSleepCalibrator, load_calibrations
+
+        try:
+            cals = load_calibrations(self.conn)
+        except sqlite3.Error:
+            return None
+        if not cals:
+            return None
+        cal = BayesianSleepCalibrator(sleep_config=self.config).lookup_calibration(
+            cals, geometry_mode, int(space_id)
+        )
+        if int(cal.n_obs) <= 0 and float(np.linalg.norm(cal.delta_xyz)) <= 1e-12:
+            return None
+        return cal
+
+    def _apply_accepted_calibration(self, episode: EpisodeData) -> EpisodeData:
+        """Debias aligned observations with an accepted (delta, sigma) calibration.
+
+        Bayesian Sleep stores ``delta`` as the systematic residual ``obs - landmark``.
+        Applying ``xyz := xyz - delta`` puts the next wake back into the landmark
+        frame. Rejected / missing calibrations leave the episode unchanged.
+        """
+        cal = self._load_accepted_calibration(episode.geometry_mode, int(episode.space_id))
+        if cal is None:
+            return episode
+        new_objs: List[EpisodeObject] = []
+        for obj in episode.objects:
+            new_objs.append(
+                EpisodeObject(
+                    label=obj.label,
+                    xyz=obj.xyz - cal.delta_xyz,
+                    size=obj.size.copy(),
+                    sigma_m=max(self.config.sigma_min_m, float(cal.sigma_m)),
+                    confidence=obj.confidence,
+                    obs_count=obj.obs_count,
+                    visual_emb=obj.visual_emb.copy() if obj.visual_emb is not None else None,
+                    external_ref=obj.external_ref,
+                    metadata=dict(obj.metadata),
+                )
+            )
+        return EpisodeData(
+            episode_id=episode.episode_id,
+            space_id=episode.space_id,
+            timestamp=episode.timestamp,
+            objects=new_objs,
+            structure=episode.structure,
+            observed_bounds=episode.observed_bounds,
+            camera_trajectory=episode.camera_trajectory,
+            wall_xz=episode.wall_xz,
+            floor_xz=episode.floor_xz,
+            voxel_size_m=episode.voxel_size_m,
+            floor_y_world=episode.floor_y_world,
+            geometry_mode=episode.geometry_mode,
+            floor_level=episode.floor_level,
+        )
+
     def consolidate_episode(self, episode: EpisodeData) -> SleepReport:
         """Consolidate one waking episode into persistent SQLite landmark memory."""
         cfg = self.config
@@ -2226,6 +2467,8 @@ class DeepSleepConsolidator:
         existing = self.get_landmarks(space_id=space_id)
         ep, align_info = self._align_episode_frame(episode, existing=existing)
         is_unaligned = align_info.status == "unaligned"
+        if not is_unaligned:
+            ep = self._apply_accepted_calibration(ep)
 
         # Persist/merge 2D structural occupancy map ONLY when first episode, aligned, or alignment disabled
         if not is_unaligned:

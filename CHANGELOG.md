@@ -25,6 +25,13 @@ Unified 3D Eyes, native 6-DoF ARKit/VIO/IMU pose ingestion, always-on structural
 - `eyes_runner.py` now delegates frame fusion, object confirmation, and structural mapping to `UnifiedEyes`, uses universal DepthPro metric depth with motion-adaptive keyframe gating, draws clean static object markers on `eyes3_topview.png`, removes legacy Colab auto-installers and football (`players`/`ball`/`passes`) report fields, and exports `unified_scene_graph.json` alongside `eyes3_report.json` and `eyes3_topview.png`.
 - `eyes.py` adds `"potted plant"`, `"kettle"`, `"cup"`, `"laptop"` to `UNIVERSAL_VOCAB` and preserves full backward compatibility for `hvwe.eyes.run_video()` while adding optional `config: UnifiedEyesConfig`.
 
+### Fixed
+
+- Accepted Bayesian Sleep `(delta, sigma)` calibrations are applied on the next Deep Sleep consolidation; rejected gates leave fusion unchanged.
+- Multi-floor room segmentation slices `wall_xz` / `floor_xz` per detected storey from that floor's camera frames, so overlapping XZ layouts stay separate and stairways still link.
+- `static_unlatched` uses a size- and uncertainty-aware clustered displacement gate, so stationary furniture jitter stays latched while a sustained move still unlatches.
+- Live `hvwe-mcp` (`src/hvwe/mcp_server.py`) exposes `hvwe_get_rooms`, `hvwe_query_room`, `hvwe_rename_room`, and `hvwe_what_changed_in_room`. The stale `src/hvwe_adapters/mcp_server.py` duplicate is removed.
+
 ## [0.2.0] — 2026-12-22
 
 Persistent metric world, MCP server, and OBB carry checks on top of `v0.1.0`.

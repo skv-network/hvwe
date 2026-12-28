@@ -683,6 +683,37 @@ class UnifiedEyes:
         unmatched = [i for i in range(len(dets)) if i not in used_dets]
         return matched_tracks, unmatched
 
+    def _static_unlatch_gate(self, tr: WorldObjectTrack, det: Dict[str, Any], eff_sigma: float) -> float:
+        """Universal displacement gate: sensor uncertainty and object size, never a class label."""
+        hx = max(
+            float(tr.half_extents[0]),
+            float(tr.half_extents[2]),
+            float(det["half_extents"][0]),
+            float(det["half_extents"][2]),
+        )
+        return max(0.32, 3.0 * float(eff_sigma), 0.70 * hx)
+
+    def _clustered_static_shift(
+        self,
+        tr: WorldObjectTrack,
+        det_pos: np.ndarray,
+        anchor: np.ndarray,
+        gate: float,
+        eff_sigma: float,
+    ) -> bool:
+        """True when the last 3 observations form a tight cluster displaced from the static anchor."""
+        hist = [p for _, p in list(tr.pos_history)[-2:]]
+        hist.append(np.asarray(det_pos, dtype=np.float64).reshape(3))
+        if len(hist) < 3:
+            return False
+        arr = np.stack(hist[-3:], axis=0)
+        med = np.median(arr, axis=0)
+        disp = float(np.linalg.norm(med - anchor))
+        spread = float(np.median(np.linalg.norm(arr - med[None, :], axis=1)))
+        if disp < gate:
+            return False
+        return spread <= max(0.50 * disp, 2.0 * float(eff_sigma), 0.12)
+
     def _update_track(self, tr: WorldObjectTrack, det: Dict[str, Any], t: float) -> None:
         dt_seen = max(0.05, t - tr.t_last_seen)
         pred_pos = tr.kf.pos
@@ -704,7 +735,8 @@ class UnifiedEyes:
                 if float(np.linalg.norm(p2 - p1)) <= self._phys_limit(tr.label, dt_a, s1, s2):
                     self.stats["surprises_accepted"] += 1
                     anchor = tr.static_anchor_pos if tr.static_anchor_pos is not None else tr.kf.pos
-                    if tr.is_static and float(np.linalg.norm(p2 - anchor)) >= 0.25:
+                    gate = self._static_unlatch_gate(tr, det, math.hypot(s2, self._cam_jitter_m))
+                    if tr.is_static and float(np.linalg.norm(p2 - anchor)) >= gate:
                         tr.static_lo = min(tr.static_lo, -2.5)
                         tr.static_anchor_pos = None
                         tr.displaced_count += 1
@@ -739,14 +771,18 @@ class UnifiedEyes:
             tr.track_hints.add(det["track_hint"])
 
         eff_sigma = float(math.hypot(det["sigma"], self._cam_jitter_m))
-        # Sustained displacement detector for confirmed static objects (unlatches is_static on 3+ consistent shifted frames)
+        # Sustained displacement detector for confirmed static objects.
+        # Unlatch only when 3+ observations form a tight cluster beyond a
+        # size- and uncertainty-aware gate, so bbox/depth jitter cannot flap furniture.
         if tr.confirmed and tr.is_static:
             if tr.static_anchor_pos is None:
                 tr.static_anchor_pos = tr.kf.pos.copy()
-            shift_gate = max(0.25, 2.5 * eff_sigma)
+            shift_gate = self._static_unlatch_gate(tr, det, eff_sigma)
             if float(np.linalg.norm(det["pos_w"] - tr.static_anchor_pos)) >= shift_gate:
                 tr.shift_streak += 1
-                if tr.shift_streak >= 3:
+                if tr.shift_streak >= 3 and self._clustered_static_shift(
+                    tr, det["pos_w"], tr.static_anchor_pos, shift_gate, eff_sigma
+                ):
                     tr.static_lo = min(tr.static_lo, -2.5)
                     tr.static_anchor_pos = None
                     tr.displaced_count += 1

@@ -7,18 +7,15 @@ Covers all 7 edge cases:
 4. Partial visit (only 1 room filmed out of 2) preserves unvisited room & landmarks without false MISSING.
 5. Wall-spike noise resistance (majority-vote occupancy + anti-split guard).
 6. Cross-room MOVED_LANDMARK (from_room_id / to_room_id) & object against shared wall side snapping.
-7. Real v19/v15 integration regression (sc_k1 + sc_k2 + sc_long1 when artifacts exist on disk).
+7. Self-contained two-visit room persistence (no external /tmp artifacts).
 """
 from __future__ import annotations
 
-import json
 import math
-import os
 import sqlite3
 from typing import Tuple
 
 import numpy as np
-import pytest
 
 from hvwe.deep_sleep import (
     DeepSleepConfig,
@@ -316,66 +313,39 @@ def test_6_cross_room_moved_landmark_and_shared_wall_side_snapping():
     assert lms2["kettle"].room_id == r2_id
 
 
-def test_7_real_v19_sc_k1_sc_k2_and_v15_sc_long1_integration():
-    """Case 7: Real Kaggle v19 (sc_k1 + sc_k2) and v15 (sc_long1) yield 2 persistent rooms, zero null IDs, room_breakdown."""
-    p1 = "/tmp/hvwe_kaggle_v19_out/sc_k1_graph.json"
-    p2 = "/tmp/hvwe_kaggle_v19_out/sc_k2_graph.json"
-    pl = "/tmp/hvwe_kaggle_v15_out/sc_long1_graph.json"
-    if not (os.path.exists(p1) and os.path.exists(p2)):
-        pytest.skip("Real v19 Kaggle artifacts not present on disk")
-
-    def _load_ep(path: str, eid: str, ts: float) -> EpisodeData:
-        G = json.load(open(path))
-        st = G.get("structure") or {}
-        objs = [
-            EpisodeObject(
-                label=o.get("label", "unknown"),
-                xyz=o["xyz"],
-                size=o.get("size") or [0.4, 0.4, 0.4],
-                confidence=float(o.get("confidence", 0.85)),
-                obs_count=int(o.get("hits", 1) or 1),
-            )
-            for o in G.get("confirmed_objects", [])
-        ]
-        return EpisodeData(
-            episode_id=eid,
-            space_id=1,
-            timestamp=ts,
-            objects=objs,
-            camera_trajectory=np.array(G.get("camera_trajectory") or [], dtype=float),
-            wall_xz=np.array(st.get("wall_xz") or [], dtype=float).reshape(-1, 2),
-            floor_xz=np.array(st.get("floor_xz") or [], dtype=float).reshape(-1, 2),
-            voxel_size_m=float(st.get("voxel_size_m", 0.2) or 0.2),
-            floor_y_world=float(st["floor_y_world"]) if st.get("floor_y_world") is not None else None,
-            geometry_mode="pose_6dof",
-        )
-
+def test_7_two_visit_rooms_are_self_contained_without_external_artifacts():
+    """Case 7: two synthetic visits persist 2 rooms and landmark IDs with no /tmp fixtures."""
+    w1, f1, tr1 = _make_two_room_grid()
+    ep1 = EpisodeData(
+        episode_id="visit_a", space_id=1, timestamp=1.0,
+        objects=[
+            EpisodeObject(label="kettle", xyz=np.array([1.6, -0.5, 1.6])),
+            EpisodeObject(label="tv", xyz=np.array([5.6, -0.5, 1.6])),
+        ],
+        wall_xz=w1, floor_xz=f1, camera_trajectory=tr1, geometry_mode="pose_6dof",
+    )
+    ep2 = EpisodeData(
+        episode_id="visit_b", space_id=1, timestamp=2.0,
+        objects=[
+            EpisodeObject(label="kettle", xyz=np.array([1.6, -0.5, 1.6])),
+            EpisodeObject(label="tv", xyz=np.array([5.6, -0.5, 1.6])),
+        ],
+        wall_xz=w1, floor_xz=f1, camera_trajectory=tr1, geometry_mode="pose_6dof",
+    )
     hemi = RightHemisphere(memory_path=":memory:", lightweight=True)
     try:
-        ep1 = _load_ep(p1, "sc_k1", 1.0)
-        ep2 = _load_ep(p2, "sc_k2", 2.0)
         res = hemi.sleep_consolidate(episodes=[ep1, ep2])
-
         topo = res["room_topology"]
         assert topo["n_rooms"] == 2
         all_lids = [lid for rm in topo["rooms"] for lid in rm["landmark_ids"]]
         assert len(all_lids) > 0
         assert all(isinstance(lid, str) and lid.startswith("lm_1_") for lid in all_lids)
-
-        # BayesianSleep ticket carries room_breakdown & worst_room_id
         bs = res["bayesian_sleep"]
         if bs and bs.get("tickets"):
             t0 = bs["tickets"][0]
             assert t0.get("room_breakdown")
             assert t0.get("worst_room_id") in {rm["room_id"] for rm in topo["rooms"]}
-
-        # Also check v15 sc_long1 gives 2 clean rooms
-        if os.path.exists(pl):
-            G_l = json.load(open(pl))
-            st_l = G_l["structure"]
-            rl = segment_rooms_from_structure(
-                st_l["wall_xz"], st_l["floor_xz"], st_l.get("voxel_size_m", 0.2), G_l["camera_trajectory"]
-            )
-            assert len(rl.rooms) == 2
+        rl = segment_rooms_from_structure(w1, f1, 0.2, tr1)
+        assert len(rl.rooms) == 2
     finally:
         hemi.close()
