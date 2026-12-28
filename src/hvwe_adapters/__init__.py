@@ -4,7 +4,7 @@ from .scene_reporter import SceneReporter, EpisodeNarrator, describe_rgb, clean_
 from .command_router import CommandRouter
 from .text_bridge import HVWETextBridge
 from .audio_adapter import AudioAdapter
-from .mcp_server import HVWEMCPServer
+from hvwe.mcp_server import HVWEMCPServer
 from .habit_compiler import HabitCompiler, AXIS_MAP
 from .cortex_knowledge import CortexAgentLoop, QwenColabBackend, HeuristicCortexBackend
 

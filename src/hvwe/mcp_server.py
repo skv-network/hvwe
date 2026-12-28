@@ -1,4 +1,4 @@
-"""HVWE v0.2 — Thin pure-CPU JSON-RPC 2.0 / MCP stdio server over RightHemisphere."""
+"""HVWE v0.3 — Thin pure-CPU JSON-RPC 2.0 / MCP stdio server over RightHemisphere."""
 from __future__ import annotations
 
 import argparse
@@ -10,7 +10,7 @@ from typing import Any, Dict, List, Optional, TextIO
 from .sdk import RightHemisphere
 
 SERVER_NAME = "hvwe-mcp"
-SERVER_VERSION = "0.2.0"
+SERVER_VERSION = "0.3.0"
 PROTOCOL_VERSION = "2024-11-05"
 
 TOOLS_SPEC: List[Dict[str, Any]] = [
@@ -21,6 +21,7 @@ TOOLS_SPEC: List[Dict[str, Any]] = [
             "type": "object",
             "properties": {
                 "include_objects": {"type": "boolean", "default": True},
+                "space_id": {"type": "integer"},
             },
         },
     },
@@ -94,6 +95,53 @@ TOOLS_SPEC: List[Dict[str, Any]] = [
             "required": ["commit_id_or_ts"],
         },
     },
+    {
+        "name": "hvwe_get_rooms",
+        "description": "Persistent topological rooms, portals, shared walls, and stairways for a space.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "space_id": {"type": "integer"},
+            },
+        },
+    },
+    {
+        "name": "hvwe_query_room",
+        "description": "Compact summary of one room by name or room_id, including landmarks and adjacent edges.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "name_or_id": {"type": "string"},
+                "space_id": {"type": "integer"},
+            },
+            "required": ["name_or_id"],
+        },
+    },
+    {
+        "name": "hvwe_rename_room",
+        "description": "Assign a persistent human/semantic name to a room.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "room_id": {"type": "string"},
+                "name": {"type": "string"},
+            },
+            "required": ["room_id", "name"],
+        },
+    },
+    {
+        "name": "hvwe_what_changed_in_room",
+        "description": "Recent MOVED/NEW/MISSING landmark changes in one room.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "name_or_id": {"type": "string"},
+                "space_id": {"type": "integer"},
+                "limit_episodes": {"type": "integer", "default": 5},
+            },
+            "required": ["name_or_id"],
+        },
+    },
 ]
 
 
@@ -144,6 +192,11 @@ class HVWEMCPServer:
                     for oid, inst in b.core.instances.items()
                     if oid != b.self_id and inst.vis_state != 3
                 ]
+                ds = getattr(b, "deep_sleep", None)
+                if ds is not None and hasattr(ds, "get_landmarks"):
+                    sid_arg = args.get("space_id")
+                    lms = ds.get_landmarks(space_id=int(sid_arg) if sid_arg is not None else None)
+                    state["landmarks"] = [lm.to_dict() for lm in lms]
             ws = getattr(b, "workspace", None)
             if ws is not None:
                 state["scale_m"] = float(getattr(ws, "_scene_scale_m", 1.0))
@@ -200,6 +253,33 @@ class HVWEMCPServer:
             if res.get("commit_id") is None:
                 raise KeyError(f"Unknown commit or timestamp: {args['commit_id_or_ts']!r}")
             return res
+
+        if name == "hvwe_get_rooms":
+            sid = args.get("space_id")
+            return b.get_rooms(space_id=int(sid) if sid is not None else None)
+
+        if name == "hvwe_query_room":
+            if "name_or_id" not in args:
+                raise ValueError("Missing required parameter: name_or_id")
+            sid = args.get("space_id")
+            return b.query_room(str(args["name_or_id"]), space_id=int(sid) if sid is not None else None)
+
+        if name == "hvwe_rename_room":
+            for k in ("room_id", "name"):
+                if k not in args:
+                    raise ValueError(f"Missing required parameter: {k}")
+            ok = b.rename_room(str(args["room_id"]), str(args["name"]))
+            return {"renamed": bool(ok), "room_id": str(args["room_id"]), "name": str(args["name"])}
+
+        if name == "hvwe_what_changed_in_room":
+            if "name_or_id" not in args:
+                raise ValueError("Missing required parameter: name_or_id")
+            sid = args.get("space_id")
+            return b.what_changed_in_room(
+                str(args["name_or_id"]),
+                space_id=int(sid) if sid is not None else None,
+                limit_episodes=int(args.get("limit_episodes", 5)),
+            )
 
         raise KeyError(f"Unknown tool: {name}")
 
