@@ -160,3 +160,114 @@ def test_multifloor_two_story_rooms_do_not_collapse_and_connect_via_stairway():
         assert {lm["label"] for lm in q1["landmarks"]} == {"bed", "nightstand"}
     finally:
         hemi.close()
+
+
+def _rect_room_grid(x0, x1, z0, z1, vs=0.2):
+    w_pts, f_pts = [], []
+    for x in np.arange(x0 - vs, x1 + vs + 1e-6, vs):
+        for z in np.arange(z0 - vs, z1 + vs + 1e-6, vs):
+            if x < x0 or x > x1 or z < z0 or z > z1:
+                w_pts.append([round(float(x), 3), round(float(z), 3)])
+            else:
+                f_pts.append([round(float(x), 3), round(float(z), 3)])
+    return w_pts, f_pts
+
+
+def _two_room_along_x(vs=0.2):
+    w, f = [], []
+    for x0, x1 in ((0.0, 3.6), (4.0, 7.6)):
+        ww, ff = _rect_room_grid(x0, x1, 0.0, 3.2, vs=vs)
+        w.extend(ww)
+        f.extend(ff)
+    return w, f
+
+
+def _two_room_along_z(vs=0.2):
+    w, f = [], []
+    for z0, z1 in ((0.0, 3.6), (4.0, 7.6)):
+        ww, ff = _rect_room_grid(0.0, 3.2, z0, z1, vs=vs)
+        w.extend(ww)
+        f.extend(ff)
+    return w, f
+
+
+def test_multifloor_overlapping_xz_layouts_use_per_floor_slices():
+    """Two storeys with distinct overlapping XZ plans must not share one mixed 2D grid."""
+    from hvwe.deep_sleep import slice_structure_for_floor_levels
+    from hvwe.room_topology import detect_floor_levels, segment_rooms_from_structure
+
+    w0, f0 = _two_room_along_x()
+    w1, f1 = _two_room_along_z()
+    wall = np.array(w0 + w1, dtype=np.float64)
+    floor = np.array(f0 + f1, dtype=np.float64)
+    wall_xyz = np.array([[x, 0.0, z] for x, z in w0] + [[x, 2.8, z] for x, z in w1], dtype=np.float64)
+    floor_xyz = np.array([[x, 0.0, z] for x, z in f0] + [[x, 2.8, z] for x, z in f1], dtype=np.float64)
+
+    f0_tr = np.column_stack([
+        np.arange(18, dtype=float),
+        np.linspace(0.8, 6.8, 18),
+        np.zeros(18),
+        np.full(18, 1.6),
+        np.zeros(18),
+    ])
+    stairs = np.column_stack([
+        np.arange(18, 23, dtype=float),
+        np.full(5, 1.6),
+        np.linspace(0.5, 2.3, 5),
+        np.full(5, 1.6),
+        np.zeros(5),
+    ])
+    f1_tr = np.column_stack([
+        np.arange(23, 41, dtype=float),
+        np.full(18, 1.6),
+        np.full(18, 2.8),
+        np.linspace(0.8, 6.8, 18),
+        np.zeros(18),
+    ])
+    traj = np.vstack([f0_tr, stairs, f1_tr])
+    info = detect_floor_levels(traj)
+    assert info["n_levels"] == 2
+
+    mixed = segment_rooms_from_structure(wall, floor, 0.2, traj)
+    from hvwe.deep_sleep import slice_xyz_structure_for_floor_levels
+    slices = slice_xyz_structure_for_floor_levels(wall_xyz, floor_xyz, info["levels"], 0.2)
+    rooms_f0 = segment_rooms_from_structure(slices[0][0], slices[0][1], 0.2, f0_tr)
+    rooms_f1 = segment_rooms_from_structure(slices[1][0], slices[1][1], 0.2, f1_tr)
+    assert len(rooms_f0.rooms) == 2
+    assert len(rooms_f1.rooms) == 2
+    # A shared union grid mixes the two plans; per-floor 3D slices recover each layout.
+    assert len(mixed.rooms) != 4
+
+    hemi = RightHemisphere(memory_path=":memory:", lightweight=True)
+    hemi.deep_sleep.config = DeepSleepConfig(enable_alignment=False)
+    try:
+        ep = EpisodeData(
+            episode_id="overlap_2floor",
+            space_id=1,
+            timestamp=1.0,
+            objects=[
+                EpisodeObject(label="kettle", xyz=np.array([1.4, 0.1, 1.6])),
+                EpisodeObject(label="tv", xyz=np.array([5.8, 0.1, 1.6])),
+                EpisodeObject(label="bed", xyz=np.array([1.6, 2.9, 1.6])),
+                EpisodeObject(label="desk", xyz=np.array([1.6, 2.9, 5.8])),
+            ],
+            wall_xz=wall,
+            floor_xz=floor,
+            camera_trajectory=traj,
+            structure={"wall_xyz": wall_xyz, "floor_xyz": floor_xyz},
+        )
+        res = hemi.sleep_consolidate(episodes=[ep])
+        topo = res["room_topology"]
+        assert topo["n_rooms"] == 4
+        by_lvl = {}
+        for rm in topo["rooms"]:
+            by_lvl.setdefault(rm["floor_level"], []).append(rm)
+        assert set(by_lvl) == {0, 1}
+        assert len(by_lvl[0]) == 2
+        assert len(by_lvl[1]) == 2
+        assert len(topo["stairways"]) == 1
+        q_k = hemi.query_room("kitchen")
+        assert q_k["found"] is True
+        assert "kettle" in {lm["label"] for lm in q_k["landmarks"]}
+    finally:
+        hemi.close()

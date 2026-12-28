@@ -386,6 +386,40 @@ def test_unified_eyes_unlatches_static_on_sustained_kettle_move():
     assert float(np.linalg.norm(tr.kf.pos - (cam_t + k_pos1))) < 0.25
 
 
+def test_static_unlatched_ignores_stationary_furniture_jitter():
+    """Depth/bbox jitter on a large stationary object must not unlatch is_static."""
+    from hvwe.unified_eyes import Detection3D, FramePacket, UnifiedEyes, UnifiedEyesConfig
+
+    eyes = UnifiedEyes(UnifiedEyesConfig(fps=5.0, confirm_frames=3))
+    R = np.eye(3, dtype=np.float64)
+    cam_t = np.array([0.0, 1.1, 0.0], dtype=np.float64)
+    pos0 = np.array([0.4, -0.2, 2.2], dtype=np.float64)
+    he = np.array([0.55, 0.40, 0.18], dtype=np.float64)
+    rng = np.random.default_rng(3)
+
+    for i in range(8):
+        eyes.step(FramePacket(
+            timestamp=i * 0.2,
+            detections=[Detection3D("tv", pos0, he, confidence=0.88, track_hint=7, uncertainty_m=0.06)],
+            camera_pose_world=(R, cam_t),
+        ))
+    tr = next(iter(eyes.tracks.values()))
+    assert tr.confirmed is True
+    assert tr.is_static is True
+
+    for j in range(16):
+        jitter = pos0 + rng.normal(0.0, 0.07, size=3)
+        jitter[1] = pos0[1]
+        eyes.step(FramePacket(
+            timestamp=1.6 + j * 0.2,
+            detections=[Detection3D("tv", jitter, he, confidence=0.88, track_hint=7, uncertainty_m=0.08)],
+            camera_pose_world=(R, cam_t),
+        ))
+    assert tr.is_static is True
+    assert eyes.stats["static_unlatched"] == 0
+    assert tr.displaced_count == 0
+
+
 def test_deep_sleep_handles_5col_scene_graph_camera_trajectory():
     """v19 finding: camera_trajectory with 5 cols [t, x, y, z, yaw] transforms xyz+yaw without reshape error."""
     from hvwe.deep_sleep import DeepSleepConsolidator
@@ -406,3 +440,112 @@ def test_deep_sleep_handles_5col_scene_graph_camera_trajectory():
     assert np.allclose(aligned.camera_trajectory[0, 1:4], [2.5, 0.3, -1.5])
     assert abs(aligned.camera_trajectory[0, 4] - (np.pi / 2.0)) < 1e-6
     assert ds._is_position_observed(np.array([1.0, 0.2, 2.0]), ep) is True
+
+
+def _landmark_mean_xyz(ds):
+    lms = ds.get_landmarks(space_id=1)
+    return np.mean([lm.xyz for lm in lms], axis=0)
+
+
+def test_accepted_calibration_is_applied_on_next_consolidation():
+    """Accepted (delta, sigma) must debias the next wake; landmarks stay near visit-1 truth."""
+    from hvwe.deep_sleep import DeepSleepConsolidator
+    from hvwe.sdk import RightHemisphere
+
+    rng = np.random.default_rng(11)
+    bias = (0.18, -0.06, 0.10)
+    hemi = RightHemisphere(memory_path=":memory:", lightweight=True)
+    hemi.deep_sleep.config.enable_alignment = False
+    hemi.bayesian_sleep.cfg.default_sigma_m = 0.45
+    hemi.bayesian_sleep.cfg.shrinkage_k = 2.0
+    hemi.bayesian_sleep.cfg.min_gain_nat = 0.02
+    try:
+        episodes = [
+            EpisodeData(
+                episode_id="v1", space_id=1, timestamp=10.0,
+                objects=_make_static_room_objects(), geometry_mode="pose_6dof",
+            )
+        ]
+        for i in range(2, 6):
+            episodes.append(
+                EpisodeData(
+                    episode_id=f"v{i}", space_id=1, timestamp=10.0 + i * 30.0,
+                    objects=_make_static_room_objects(bias_xyz=bias, noise_std=0.02, rng=rng),
+                    geometry_mode="pose_6dof",
+                )
+            )
+        out = hemi.sleep_consolidate(episodes=episodes)
+        assert out["bayesian_sleep"]["accepted"] is True, out["bayesian_sleep"]["reason"]
+        stored = load_calibrations(hemi.world_history.conn)
+        assert stored
+        cal = hemi.get_sensor_calibration(space_id=1, geometry_mode="pose_6dof")
+        assert float(np.linalg.norm(cal.delta_xyz)) > 0.04
+
+        before = _landmark_mean_xyz(hemi.deep_sleep)
+        next_ep = EpisodeData(
+            episode_id="v6", space_id=1, timestamp=400.0,
+            objects=_make_static_room_objects(bias_xyz=bias, noise_std=0.01, rng=rng),
+            geometry_mode="pose_6dof",
+        )
+        hemi.deep_sleep.consolidate_episode(next_ep)
+        after = _landmark_mean_xyz(hemi.deep_sleep)
+        truth = np.mean([o.xyz for o in _make_static_room_objects()], axis=0)
+        err_after = float(np.linalg.norm(after - truth))
+
+        # Control: same biased wake without applying the stored calibration.
+        conn = sqlite3.connect(":memory:")
+        ds = DeepSleepConsolidator(conn, config=DeepSleepConfig(enable_alignment=False))
+        for ep in episodes:
+            ds.consolidate_episode(ep)
+        ds.consolidate_episode(next_ep)
+        control = _landmark_mean_xyz(ds)
+        err_control = float(np.linalg.norm(control - truth))
+        assert err_after < err_control - 0.02
+        assert err_after < 0.15
+        assert float(np.linalg.norm(after - before)) < 0.10
+    finally:
+        hemi.close()
+
+
+def test_rejected_calibration_has_zero_effect_on_next_consolidation():
+    """A no_gain / rejected gate must not write calibrations or change later fusion."""
+    from hvwe.deep_sleep import DeepSleepConsolidator
+    from hvwe.sdk import RightHemisphere
+
+    hemi = RightHemisphere(memory_path=":memory:", lightweight=True)
+    hemi.deep_sleep.config.enable_alignment = False
+    # Force a rejected gate even if a tighter sigma would otherwise be accepted.
+    hemi.bayesian_sleep.cfg.min_gain_nat = 10.0
+    try:
+        episodes = [
+            EpisodeData(
+                episode_id="v1", space_id=1, timestamp=10.0,
+                objects=_make_static_room_objects(), geometry_mode="pose_6dof",
+            ),
+            EpisodeData(
+                episode_id="v2", space_id=1, timestamp=70.0,
+                objects=_make_static_room_objects(), geometry_mode="pose_6dof",
+            ),
+        ]
+        out = hemi.sleep_consolidate(episodes=episodes)
+        assert out["bayesian_sleep"]["accepted"] is False
+        assert out["bayesian_sleep"]["reason"] in {"no_gain", "insufficient_visits", "no_comparable_visits"}
+        assert load_calibrations(hemi.world_history.conn) == {}
+
+        next_ep = EpisodeData(
+            episode_id="v3", space_id=1, timestamp=130.0,
+            objects=_make_static_room_objects(bias_xyz=(0.16, 0.0, 0.0)),
+            geometry_mode="pose_6dof",
+        )
+        hemi.deep_sleep.consolidate_episode(next_ep)
+        got = _landmark_mean_xyz(hemi.deep_sleep)
+
+        conn = sqlite3.connect(":memory:")
+        ds = DeepSleepConsolidator(conn, config=DeepSleepConfig(enable_alignment=False))
+        for ep in episodes:
+            ds.consolidate_episode(ep)
+        ds.consolidate_episode(next_ep)
+        control = _landmark_mean_xyz(ds)
+        assert float(np.linalg.norm(got - control)) < 1e-9
+    finally:
+        hemi.close()

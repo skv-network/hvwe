@@ -137,6 +137,10 @@ def test_mcp_server_all_6_tools_and_jsonrpc_stdio(tmp_path):
             "hvwe_imagine_carry",
             "hvwe_world_diff",
             "hvwe_checkout_at",
+            "hvwe_get_rooms",
+            "hvwe_query_room",
+            "hvwe_rename_room",
+            "hvwe_what_changed_in_room",
         ]
 
         emb = np.zeros(384, dtype=np.float32)
