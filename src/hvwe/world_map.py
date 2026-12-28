@@ -578,8 +578,30 @@ class StructuralMap:
             return np.zeros((0, 2), dtype=np.float64)
         return np.asarray(sorted(wall_xz), dtype=np.float64) * self.voxel_size
 
+    @staticmethod
+    def _round_xyz(pts: np.ndarray) -> List[List[float]]:
+        if pts is None or len(pts) == 0:
+            return []
+        arr = np.asarray(pts, dtype=np.float64).reshape(-1, 3)
+        order = np.lexsort((arr[:, 2], arr[:, 1], arr[:, 0]))
+        return [[round(float(x), 3), round(float(y), 3), round(float(z), 3)] for x, y, z in arr[order]]
+
+    def wall_voxels_xyz(self) -> np.ndarray:
+        """Confirmed wall/structure voxel centres in world metres."""
+        keys = self._confirmed_keys(surface="wall") + self._confirmed_keys(surface="structure")
+        if not keys:
+            return np.zeros((0, 3), dtype=np.float64)
+        return np.asarray(sorted(set(keys)), dtype=np.float64) * self.voxel_size
+
+    def floor_voxels_xyz(self) -> np.ndarray:
+        """Confirmed floor voxel centres in world metres."""
+        keys = self._confirmed_keys(surface="floor")
+        if not keys:
+            return np.zeros((0, 3), dtype=np.float64)
+        return np.asarray(sorted(set(keys)), dtype=np.float64) * self.voxel_size
+
     def export_2d_layers(self) -> Dict[str, Any]:
-        """Export compact deduplicated 2D XZ wall and floor occupancy layers in world meters."""
+        """Export compact 2D XZ layers plus confirmed 3D wall/floor voxels."""
         walls = self.wall_footprint()
         floors = self.traversable_footprint()
         return {
@@ -587,6 +609,8 @@ class StructuralMap:
             "floor_y_world": round(float(self.ground_y), 4),
             "wall_xz": [[round(float(x), 3), round(float(z), 3)] for x, z in walls],
             "floor_xz": [[round(float(x), 3), round(float(z), 3)] for x, z in floors],
+            "wall_xyz": self._round_xyz(self.wall_voxels_xyz()),
+            "floor_xyz": self._round_xyz(self.floor_voxels_xyz()),
         }
 
     def traversable_footprint(self) -> np.ndarray:
@@ -718,4 +742,6 @@ class StructuralMap:
             "structural_boxes_count": int(len(boxes)),
             "wall_xz": [[round(float(x), 3), round(float(z), 3)] for x, z in walls],
             "floor_xz": [[round(float(x), 3), round(float(z), 3)] for x, z in walk],
+            "wall_xyz": self._round_xyz(self.wall_voxels_xyz()),
+            "floor_xyz": self._round_xyz(self.floor_voxels_xyz()),
         }

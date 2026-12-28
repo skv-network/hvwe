@@ -271,3 +271,68 @@ def test_multifloor_overlapping_xz_layouts_use_per_floor_slices():
         assert "kettle" in {lm["label"] for lm in q_k["landmarks"]}
     finally:
         hemi.close()
+
+
+def _stamp_structural_map(smap, wall_xz, floor_xz, y_floor, y_wall, hits=3):
+    cam = np.array([1.6, y_floor + 1.5, 1.6], dtype=np.float64)
+    walls = np.array([[x, y_wall, z] for x, z in wall_xz], dtype=np.float64)
+    floors = np.array([[x, y_floor, z] for x, z in floor_xz], dtype=np.float64)
+    labels = ["wall"] * len(walls) + ["floor"] * len(floors)
+    pts = np.vstack([walls, floors]) if len(walls) and len(floors) else (walls if len(walls) else floors)
+    for _ in range(hits):
+        smap.integrate_points(cam, pts, surface_labels=labels, carve_free=False)
+
+
+def test_multifloor_scene_graph_export_recovers_overlapping_floors():
+    """Honest path: StructuralMap/UnifiedEyes export -> scene_graph -> EpisodeData -> sleep."""
+    from hvwe.deep_sleep import episode_from_scene_graph, extract_xyz_structure
+    from hvwe.unified_eyes import UnifiedEyes, UnifiedEyesConfig
+    from hvwe.world_map import StructuralMap
+
+    w0, f0 = _two_room_along_x()
+    w1, f1 = _two_room_along_z()
+    smap = StructuralMap(voxel_size_m=0.20, min_hits=2, ground_y=0.0)
+    _stamp_structural_map(smap, w0, f0, y_floor=0.0, y_wall=1.0)
+    _stamp_structural_map(smap, w1, f1, y_floor=2.8, y_wall=3.8)
+
+    f0_tr = [
+        (float(i) * 0.2, float(x), 1.5, 1.6, 0.0)
+        for i, x in enumerate(np.linspace(0.8, 6.8, 18))
+    ]
+    stairs = [
+        (3.6 + i * 0.2, 1.6, float(y), 1.6, 0.0)
+        for i, y in enumerate(np.linspace(1.9, 3.9, 5))
+    ]
+    f1_tr = [
+        (4.6 + i * 0.2, 1.6, 4.3, float(z), 0.0)
+        for i, z in enumerate(np.linspace(0.8, 6.8, 18))
+    ]
+    eyes = UnifiedEyes(UnifiedEyesConfig(confirm_frames=3))
+    eyes.structure = smap
+    eyes.camera_trajectory = f0_tr + stairs + f1_tr
+    sg = eyes.export_scene_graph(space_id=1)
+
+    assert "wall_xz" in sg["structure"] and "floor_xz" in sg["structure"]
+    assert len(sg["structure"]["wall_xyz"]) > 0
+    assert len(sg["structure"]["floor_xyz"]) > 0
+
+    ep = episode_from_scene_graph(sg, episode_id="export_2floor", timestamp=1.0)
+    wall_xyz, floor_xyz = extract_xyz_structure(ep)
+    assert len(wall_xyz) > 0 and len(floor_xyz) > 0
+    assert ep.structure == sg["structure"]
+
+    hemi = RightHemisphere(memory_path=":memory:", lightweight=True)
+    hemi.deep_sleep.config = DeepSleepConfig(enable_alignment=False)
+    try:
+        res = hemi.sleep_consolidate(episodes=[ep])
+        topo = res["room_topology"]
+        assert topo["n_rooms"] == 4
+        by_lvl = {}
+        for rm in topo["rooms"]:
+            by_lvl.setdefault(rm["floor_level"], []).append(rm)
+        assert set(by_lvl) == {0, 1}
+        assert len(by_lvl[0]) == 2
+        assert len(by_lvl[1]) == 2
+        assert len(topo["stairways"]) == 1
+    finally:
+        hemi.close()

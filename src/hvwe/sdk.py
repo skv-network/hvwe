@@ -18,7 +18,7 @@ from .callosum import CallosumBus, P0_AUTONOMOUS, P1_INTERRUPT, P2_MANDATORY, P3
 from .property_memory import PropertyMemory
 from .world_history import WorldDBConfig, WorldHistory
 from .geometry_mode import GeometryMode
-from .deep_sleep import DeepSleepConsolidator, EpisodeData
+from .deep_sleep import DeepSleepConsolidator, EpisodeData, episode_from_scene_graph
 from .bayesian_sleep import BayesianSleepCalibrator, ContextCalibration, load_calibrations
 from .room_topology import segment_rooms_from_structure
 
@@ -955,9 +955,16 @@ class RightHemisphere:
         if episodes is not None:
             if isinstance(episodes, EpisodeData):
                 ep_list = [episodes]
-                deep_sleep_res = self.deep_sleep.consolidate_episode(episodes).to_dict()
+            elif isinstance(episodes, dict):
+                ep_list = [episode_from_scene_graph(episodes)]
             else:
-                ep_list = list(episodes)
+                ep_list = [
+                    ep if isinstance(ep, EpisodeData) else episode_from_scene_graph(ep)
+                    for ep in episodes
+                ]
+            if len(ep_list) == 1:
+                deep_sleep_res = self.deep_sleep.consolidate_episode(ep_list[0]).to_dict()
+            else:
                 deep_sleep_res = self.deep_sleep.consolidate_episodes(ep_list).to_dict()
             if len(ep_list) >= 2:
                 bayesian_sleep_res = self.bayesian_sleep.calibrate_and_gate(
