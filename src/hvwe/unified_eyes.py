@@ -31,6 +31,15 @@ from .contracts import PolarUncertainty, SensoryPulse
 from .ego_motion import SceneStabilizer
 from .staticness import SPRT_UP, StaticnessModel, phys_max, speed_llr
 from .world_map import StructuralMap
+from .world_state import (
+    DEFAULT_SIGMA_V,
+    DynamicTrack,
+    is_dynamic_p_stat,
+    mask_points_near_dynamics,
+    pose_sigma_m,
+    stationarity_probability,
+    world_displacement_m,
+)
 
 
 def _sigmoid(x: float) -> float:
@@ -195,6 +204,7 @@ class WorldObjectTrack:
     shift_streak: int = 0
     displaced_count: int = 0
     static_anchor_pos: Optional[np.ndarray] = None
+    p_stat: float = 0.72
 
     @property
     def label(self) -> str:
@@ -282,6 +292,7 @@ class UnifiedEyes:
         self.fov_half_tan: float = fov_half_tan
 
         self.tracks: Dict[int, WorldObjectTrack] = {}
+        self.dynamic_tracks: Dict[int, DynamicTrack] = {}
         self.retired_objects: List[Dict[str, Any]] = []
         self.camera_trajectory: List[Tuple[float, float, float, float, float]] = []
         self._next_obj_id: int = 1
@@ -1078,7 +1089,19 @@ class UnifiedEyes:
             (round(t, 3), round(float(cam_p[0]), 3), round(float(cam_p[1]), 3), round(float(cam_p[2]), 3), round(_yaw_from_r2(self.cam_R), 4))
         )
 
-        # 3. Integrate structural 3D environment geometry (skip on rejected VO pose jumps!)
+        # 3. Pre-filter detections, associate, then refresh kinematic p_stat / DynamicTrack
+        dets = self._prepare_detections(packet.detections)
+        matched, unmatched = self._associate(dets, t, dt)
+        for oid, di in matched.items():
+            self._update_track(self.tracks[oid], dets[di], t)
+        created_ids: Set[int] = set()
+        for di in unmatched:
+            created_ids.add(self._create_tentative(dets[di], t).obj_id)
+        self._handle_unmatched_tracks(set(matched.keys()) | created_ids, t)
+        self._deduplicate_tracks()
+        self._refresh_dynamic_tracks(t, dt)
+
+        # 4. Integrate structural geometry, excluding surface hits on dynamic tracks
         struct_upd = {"occupied_updates": 0, "free_updates": 0}
         if not self._last_pose_jump_rejected and packet.surface_points_cam is not None and len(packet.surface_points_cam) > 0:
             pts_cam = np.asarray(packet.surface_points_cam, dtype=np.float64).reshape(-1, 3)
@@ -1089,22 +1112,11 @@ class UnifiedEyes:
                 s_lbls = None
                 if packet.surface_labels is not None:
                     s_lbls = [packet.surface_labels[i] for i, ok in enumerate(depth_ok) if ok]
-                struct_upd = self.structure.integrate_points(cam_p, pts_w, surface_labels=s_lbls)
+                pts_w, s_lbls = self._mask_dynamic_surface(pts_w, s_lbls)
+                if len(pts_w) > 0:
+                    struct_upd = self.structure.integrate_points(cam_p, pts_w, surface_labels=s_lbls)
 
-        # 4. Pre-filter detections (confidence + metric plausibility + intra-frame 3D dedup)
-        dets = self._prepare_detections(packet.detections)
-
-        # 5. Geometry-first association, Bayesian confirmation gate & cross-track 3D dedup
-        matched, unmatched = self._associate(dets, t, dt)
-        for oid, di in matched.items():
-            self._update_track(self.tracks[oid], dets[di], t)
-        created_ids: Set[int] = set()
-        for di in unmatched:
-            created_ids.add(self._create_tentative(dets[di], t).obj_id)
-        self._handle_unmatched_tracks(set(matched.keys()) | created_ids, t)
-        self._deduplicate_tracks()
-
-        # 6. Emit ONLY confirmed 3D world objects to RightHemisphere
+        # 5. Emit ONLY confirmed 3D world objects to RightHemisphere
         world_pulses = self._build_confirmed_pulses(t)
         hemi_out = self._step_hemisphere(world_pulses, dt)
         self._t_prev = t
@@ -1202,6 +1214,57 @@ class UnifiedEyes:
                 return True
         return not has_context
 
+    def _track_p_stat(self, tr: WorldObjectTrack) -> float:
+        positions = [p for _, p in tr.pos_history]
+        disp = world_displacement_m(positions)
+        sig = pose_sigma_m(self._cam_jitter_m, tr.kf.pos_sigma)
+        return stationarity_probability(disp, sig, n_obs=len(positions))
+
+    def _refresh_dynamic_tracks(self, t: float, dt: float) -> None:
+        live: Set[int] = set()
+        for oid, tr in self.tracks.items():
+            tr.p_stat = float(self._track_p_stat(tr))
+            if not tr.confirmed or not is_dynamic_p_stat(tr.p_stat):
+                continue
+            live.add(int(oid))
+            dyn = self.dynamic_tracks.get(int(oid))
+            if dyn is None:
+                dyn = DynamicTrack(
+                    oid, tr.kf.pos, label=tr.label, pos_sigma=tr.kf.pos_sigma,
+                    sigma_v=DEFAULT_SIGMA_V, timestamp=t, half_extents=tr.half_extents,
+                )
+                self.dynamic_tracks[int(oid)] = dyn
+            else:
+                dyn.coast(max(1e-3, t - dyn.t), timestamp=t)
+                dyn.update(tr.kf.pos, meas_sigma=max(0.08, tr.kf.pos_sigma), timestamp=t)
+            dyn.p_stat = float(tr.p_stat)
+            dyn.label = tr.label
+        for oid, dyn in list(self.dynamic_tracks.items()):
+            if oid in live:
+                continue
+            if oid in self.tracks and self.tracks[oid].confirmed:
+                dyn.coast(max(1e-3, dt), timestamp=t)
+                dyn.p_stat = float(self.tracks[oid].p_stat)
+            else:
+                self.dynamic_tracks.pop(oid, None)
+
+    def _mask_dynamic_surface(
+        self,
+        pts_w: np.ndarray,
+        labels: Optional[List[Optional[str]]],
+    ) -> Tuple[np.ndarray, Optional[List[Optional[str]]]]:
+        centers, radii = [], []
+        for dyn in self.dynamic_tracks.values():
+            centers.append(dyn.pos)
+            radii.append(float(np.max(dyn.half_extents)) + 0.20)
+        if not centers:
+            return pts_w, labels
+        keep = mask_points_near_dynamics(pts_w, centers, radii)
+        pts = pts_w[keep]
+        if labels is None:
+            return pts, None
+        return pts, [lb for lb, ok in zip(labels, keep) if ok]
+
     def confirmed_objects(self) -> List[Dict[str, Any]]:
         """All currently confirmed 3D objects in the primary WorldMap."""
         out: List[Dict[str, Any]] = []
@@ -1233,6 +1296,7 @@ class UnifiedEyes:
             "confirm_prob": round(float(tr.confirm_prob), 3),
             "hits": int(tr.hits),
             "static": bool(tr.is_static),
+            "p_stat": round(float(tr.p_stat), 4),
             "in_view": bool(tr.in_view),
             "predicted": int(tr.last_predicted_flag),
             "tracker_hints": sorted(tr.track_hints),
@@ -1253,6 +1317,7 @@ class UnifiedEyes:
             "confirmed_objects": confirmed,
             "structural_objects": structural,
             "structure": struct_summary,
+            "dynamic_tracks": [dt.to_dict() for dt in self.dynamic_tracks.values()],
             "camera_trajectory": [list(p) for p in self.camera_trajectory],
             "camera_centers_xyz": [[p[1], p[2], p[3]] for p in self.camera_trajectory],
             "stats": dict(self.stats),

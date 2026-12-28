@@ -1,0 +1,228 @@
+"""v0.4.0 Gate #1: static vs dynamic separation, 3D tracks, SE(2) immunity, sigma_v sleep."""
+from __future__ import annotations
+
+import math
+import sqlite3
+
+import numpy as np
+
+from hvwe.bayesian_sleep import BayesianSleepCalibrator
+from hvwe.deep_sleep import (
+    DeepSleepConsolidator,
+    EpisodeData,
+    EpisodeObject,
+    episode_from_scene_graph,
+)
+from hvwe.unified_eyes import Detection3D, FramePacket, UnifiedEyes, UnifiedEyesConfig
+from hvwe.world_state import (
+    DEFAULT_SIGMA_V,
+    DynamicTrack,
+    displacement_gate_m,
+    is_dynamic_p_stat,
+    place_persistence,
+    stationarity_probability,
+    world_displacement_m,
+)
+
+
+def _rot2(yaw: float) -> np.ndarray:
+    c, s = math.cos(yaw), math.sin(yaw)
+    return np.array([[c, -s], [s, c]], dtype=np.float64)
+
+
+def _world_to_cam(pts_w: np.ndarray, R: np.ndarray, T: np.ndarray, cam_h: float) -> np.ndarray:
+    xz_c = (pts_w[:, [0, 2]] - T[None, :]) @ R
+    y_c = pts_w[:, 1] - cam_h
+    return np.stack([xz_c[:, 0], y_c, xz_c[:, 1]], axis=1)
+
+
+def _rect_room_surfaces(size: float = 3.2, vs: float = 0.20):
+    xs = np.arange(0.0, size + 1e-9, vs)
+    zs = np.arange(0.0, size + 1e-9, vs)
+    ys = np.arange(0.4, 2.21, 0.40)
+    walls, floors = [], []
+    for y in ys:
+        for x in xs:
+            walls.append([x, y, 0.0])
+            walls.append([x, y, size])
+        for z in zs:
+            walls.append([0.0, y, z])
+            walls.append([size, y, z])
+    for x in xs:
+        for z in zs:
+            floors.append([x, 0.0, z])
+    return np.asarray(walls, dtype=np.float64), np.asarray(floors, dtype=np.float64)
+
+
+def test_p_stat_drops_on_motion_and_holds_under_camera_jitter():
+    rng = np.random.default_rng(7)
+    sigma_pose = 0.08
+    gate = displacement_gate_m(sigma_pose)
+    jitter = [np.array([1.0, 0.4, 1.2]) + rng.normal(0.0, 0.025, size=3) for _ in range(12)]
+    disp_j = world_displacement_m(jitter)
+    p_j = stationarity_probability(disp_j, sigma_pose, n_obs=len(jitter))
+    assert disp_j < gate
+    assert p_j > 0.95
+
+    walk = [np.array([0.4 + 0.18 * i, 0.9, 1.0]) for i in range(12)]
+    disp_w = world_displacement_m(walk)
+    p_w = stationarity_probability(disp_w, sigma_pose, n_obs=len(walk))
+    assert disp_w > gate
+    assert p_w == 0.0
+    assert is_dynamic_p_stat(p_w)
+
+
+def test_dynamic_track_kalman_predict_and_occlusion_coast():
+    tr = DynamicTrack("w1", np.array([0.0, 0.9, 0.0]), sigma_v=0.35, timestamp=0.0)
+    t = 0.0
+    for i in range(1, 8):
+        t = i * 0.2
+        z = np.array([0.24 * i, 0.9, 0.02 * i])
+        tr.coast(0.2, timestamp=t)
+        tr.update(z, meas_sigma=0.05, timestamp=t)
+    pred, sig = tr.predict(0.5)
+    truth = np.array([0.24 * 7 + 1.2 * 0.5, 0.9, 0.02 * 7 + 0.1 * 0.5])
+    assert float(np.linalg.norm(pred - truth)) < 0.35
+    assert 0.05 < sig < 1.5
+
+    coast_pos, coast_sig = tr.coast(0.6, timestamp=t + 0.6)
+    assert coast_sig > sig
+    assert float(np.linalg.norm(coast_pos - pred)) < 0.45
+    assert tr.misses >= 1
+
+
+def test_moved_landmark_is_not_a_dynamic_track():
+    # Zero within-visit velocity: rigid object relocated between visits.
+    still = [np.array([1.2, 0.4, 1.1]) + np.array([0.01, 0.0, -0.01]) for _ in range(8)]
+    p_stat = stationarity_probability(world_displacement_m(still), 0.07, n_obs=8)
+    assert p_stat > 0.95
+    persist_before = place_persistence(p_stat, visits_seen=2, moved_count=0)
+    persist_after = place_persistence(p_stat, visits_seen=2, moved_count=1)
+    assert persist_after < persist_before
+    assert persist_after <= 0.50
+
+    conn = sqlite3.connect(":memory:")
+    ds = DeepSleepConsolidator(conn)
+    ep1 = EpisodeData(
+        episode_id="m1",
+        space_id=3,
+        timestamp=0.0,
+        objects=[
+            EpisodeObject("chair", np.array([1.2, 0.4, 1.1]), sigma_m=0.12, metadata={"p_stat": 0.99}),
+            EpisodeObject("desk", np.array([2.2, 0.5, 1.8]), sigma_m=0.12, metadata={"p_stat": 0.99}),
+            EpisodeObject("shelf", np.array([0.4, 0.6, 2.2]), sigma_m=0.12, metadata={"p_stat": 0.99}),
+            EpisodeObject("lamp", np.array([1.8, 0.7, 0.5]), sigma_m=0.12, metadata={"p_stat": 0.99}),
+        ],
+        observed_bounds=([0.0, 0.0, 0.0], [3.0, 2.0, 3.0]),
+    )
+    ds.consolidate_episode(ep1)
+    ep2 = EpisodeData(
+        episode_id="m2",
+        space_id=3,
+        timestamp=60.0,
+        observed_bounds=([0.0, 0.0, 0.0], [3.0, 2.0, 3.0]),
+        objects=[
+            EpisodeObject("chair", np.array([2.4, 0.4, 1.1]), sigma_m=0.12, metadata={"p_stat": 0.99}),
+            EpisodeObject("desk", np.array([2.2, 0.5, 1.8]), sigma_m=0.12, metadata={"p_stat": 0.99}),
+            EpisodeObject("shelf", np.array([0.4, 0.6, 2.2]), sigma_m=0.12, metadata={"p_stat": 0.99}),
+            EpisodeObject("lamp", np.array([1.8, 0.7, 0.5]), sigma_m=0.12, metadata={"p_stat": 0.99}),
+        ],
+        dynamic_tracks=[],
+    )
+    rep = ds.consolidate_episode(ep2)
+    kinds = {a["kind"] for a in rep.preserved_anomalies}
+    assert "MOVED_LANDMARK" in kinds
+    lms = ds.get_landmarks(space_id=3)
+    chairs = [lm for lm in lms if lm.label == "chair"]
+    assert chairs, "moved chair must remain a rigid landmark"
+    assert chairs[0].moved_count >= 1
+    dyn_n = conn.execute("SELECT COUNT(*) FROM dynamic_tracks").fetchone()[0]
+    assert int(dyn_n) == 0
+
+
+def _run_room_visit(yaw: float, T: np.ndarray, walkers: bool, seed: int) -> dict:
+    rng = np.random.default_rng(seed)
+    walls, floors = _rect_room_surfaces()
+    cfg = UnifiedEyesConfig(fps=5.0, voxel_size_m=0.20, confirm_frames=3, confirm_prob=0.60, min_det_conf=0.20)
+    eyes = UnifiedEyes(config=cfg)
+    R = _rot2(yaw)
+    cam_h = 1.45
+    n = 22
+    for i in range(n):
+        t = i * 0.2
+        cam_T = T + np.array([1.4 + 0.02 * math.sin(i * 0.3), 1.3 + 0.015 * i], dtype=np.float64)
+        pts_w = np.vstack([walls, floors])
+        lbls = ["wall"] * len(walls) + ["floor"] * len(floors)
+        dets = []
+        if walkers:
+            p1 = np.array([0.55 + 0.09 * i, 0.90, 0.70 + 0.04 * i], dtype=np.float64)
+            p2 = np.array([2.55 - 0.08 * i, 0.88, 2.40 - 0.05 * i], dtype=np.float64)
+            for p, hint, half in (
+                (p1, 11, np.array([0.22, 0.45, 0.18])),
+                (p2, 12, np.array([0.20, 0.42, 0.18])),
+            ):
+                blob = p[None, :] + rng.normal(0.0, 0.04, size=(18, 3))
+                pts_w = np.vstack([pts_w, blob])
+                lbls.extend(["wall"] * len(blob))
+                pc = _world_to_cam(p.reshape(1, 3), R, cam_T, cam_h)[0]
+                dets.append(
+                    Detection3D(
+                        label="walker",
+                        center_cam=pc,
+                        half_extents=half,
+                        confidence=0.92,
+                        track_hint=hint,
+                        uncertainty_m=0.08,
+                    )
+                )
+        pts_c = _world_to_cam(pts_w, R, cam_T, cam_h)
+        vis = pts_c[:, 2] > 0.35
+        eyes.step(
+            FramePacket(
+                timestamp=t,
+                detections=dets,
+                surface_points_cam=pts_c[vis],
+                surface_labels=[lb for lb, ok in zip(lbls, vis) if ok],
+                camera_pose_world=(R, np.array([cam_T[0], cam_T[1], cam_h])),
+            )
+        )
+    return eyes.export_scene_graph(space_id=4)
+
+
+def test_gate1_empty_then_walking_agents_se2_no_phantoms_and_sigma_v():
+    sg1 = _run_room_visit(yaw=0.0, T=np.zeros(2), walkers=False, seed=1)
+    yaw2 = math.radians(18.0)
+    T2 = np.array([0.35, -0.22], dtype=np.float64)
+    sg2 = _run_room_visit(yaw=yaw2, T=T2, walkers=True, seed=2)
+
+    assert sg2.get("dynamic_tracks"), "walking agents must export dynamic_tracks"
+    for obj in sg2.get("confirmed_objects") or []:
+        if is_dynamic_p_stat(float(obj.get("p_stat", 1.0))):
+            assert obj["label"] == "walker"
+
+    ep1 = episode_from_scene_graph(sg1, episode_id="g1_v1", timestamp=1.0, space_id=4)
+    ep2 = episode_from_scene_graph(sg2, episode_id="g1_v2", timestamp=80.0, space_id=4)
+    assert ep1.objects == []
+    assert all(obj.label != "walker" for obj in ep2.objects)
+    assert ep2.dynamic_tracks
+
+    conn = sqlite3.connect(":memory:")
+    ds = DeepSleepConsolidator(conn)
+    rep1 = ds.consolidate_episode(ep1)
+    assert rep1.alignment.status == "first_episode"
+    rep2 = ds.consolidate_episode(ep2)
+    assert rep2.alignment.status == "aligned", rep2.alignment.reason
+    assert float(rep2.alignment.residual_m) <= 0.07
+
+    labels = [r[0] for r in conn.execute("SELECT label FROM deep_sleep_landmarks WHERE space_id = 4")]
+    assert labels.count("walker") == 0
+    n_lm = conn.execute("SELECT COUNT(*) FROM deep_sleep_landmarks WHERE space_id = 4").fetchone()[0]
+    assert int(n_lm) == 0
+
+    cal = BayesianSleepCalibrator()
+    gate = cal.calibrate_and_gate([ep1, ep2], conn)
+    assert gate.forecast_nll_candidate < gate.forecast_nll_baseline
+    assert gate.sigma_v_accepted is True
+    assert gate.sigma_v < DEFAULT_SIGMA_V
+    if gate.forecast_err_baseline > 0.0:
+        assert gate.forecast_err_candidate <= gate.forecast_err_baseline + 1e-6

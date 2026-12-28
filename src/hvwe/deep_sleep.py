@@ -23,6 +23,14 @@ from .structure_primitives import (
     xz_from_structure_dict,
     xyz_from_structure_dict,
 )
+from .world_state import (
+    WorldStateStore,
+    filter_static_objects,
+    is_dynamic_p_stat,
+    is_static_anchor,
+    object_p_stat,
+    transform_dynamic_tracks,
+)
 
 
 @dataclass
@@ -104,6 +112,7 @@ class EpisodeData:
     floor_y_world: Optional[float] = None
     geometry_mode: str = "pose_6dof"
     floor_level: Optional[int] = None
+    dynamic_tracks: List[Dict[str, Any]] = field(default_factory=list)
 
 
 @dataclass
@@ -624,6 +633,9 @@ def episode_from_scene_graph(
     if raw_objs is None:
         raw_objs = [o for o in (sg.get("objects") or []) if not o.get("structural")]
     for obj in raw_objs or []:
+        p_stat = object_p_stat(obj, default=(0.0 if obj.get("static") is False else 1.0))
+        if is_dynamic_p_stat(p_stat):
+            continue
         xyz = obj.get("xyz") or obj.get("pos") or [0.0, 0.0, 0.0]
         size = obj.get("size") or [0.4, 0.4, 0.4]
         objs.append(
@@ -634,6 +646,7 @@ def episode_from_scene_graph(
                 sigma_m=float(obj.get("sigma_m", obj.get("uncertainty_m", 0.25)) or 0.25),
                 confidence=float(obj.get("confidence", 0.85) or 0.85),
                 obs_count=int(obj.get("hits", obj.get("obs_count", 1)) or 1),
+                metadata={"p_stat": float(p_stat)},
             )
         )
     traj = sg.get("camera_trajectory")
@@ -650,6 +663,7 @@ def episode_from_scene_graph(
         voxel_size_m=float(st.get("voxel_size_m", 0.2) or 0.2),
         floor_y_world=None if st.get("floor_y_world") is None else float(st.get("floor_y_world")),
         geometry_mode=str(sg.get("geometry_mode") or geometry_mode),
+        dynamic_tracks=list(sg.get("dynamic_tracks") or []),
     )
 
 
@@ -668,6 +682,7 @@ class DeepSleepConsolidator:
         self.world_history = world_history
         self.config = config or DeepSleepConfig()
         self._init_schema()
+        self.world_state = WorldStateStore(self.conn)
 
     def _init_schema(self) -> None:
         self.conn.execute(
@@ -1793,6 +1808,9 @@ class DeepSleepConsolidator:
             floor_y_world=new_floor_y,
             geometry_mode=episode.geometry_mode,
             floor_level=episode.floor_level,
+            dynamic_tracks=transform_dynamic_tracks(
+                getattr(episode, "dynamic_tracks", []) or [], R, t_xz, float(dy)
+            ),
         )
 
     def _align_structural_se2(
@@ -2185,11 +2203,24 @@ class DeepSleepConsolidator:
         if not episode.objects:
             return episode, AlignmentInfo(status="unaligned", method="landmark_se2", reason="empty_episode")
 
-        # Candidate same-label correspondences (mem_idx, ep_idx)
+        # Candidate same-label correspondences (mem_idx, ep_idx); walls handled above.
+        first_reloc = all(int(lm.visits_seen) <= 1 for lm in mem) if mem else True
         cands: List[Tuple[int, int]] = []
         for li, lm in enumerate(mem):
+            if not is_static_anchor(
+                1.0, int(lm.visits_seen), first_reloc=first_reloc,
+                confidence=float(lm.confidence), moved_count=int(lm.moved_count),
+            ):
+                continue
             lm_lbl = _norm_label(lm.label)
             for oi, obj in enumerate(episode.objects):
+                if is_dynamic_p_stat(object_p_stat(obj)):
+                    continue
+                if not is_static_anchor(
+                    object_p_stat(obj), 1, first_reloc=True,
+                    confidence=float(obj.confidence), moved_count=0,
+                ):
+                    continue
                 if _norm_label(obj.label) == lm_lbl:
                     cands.append((li, oi))
 
@@ -2605,6 +2636,7 @@ class DeepSleepConsolidator:
             floor_y_world=episode.floor_y_world,
             geometry_mode=episode.geometry_mode,
             floor_level=episode.floor_level,
+            dynamic_tracks=list(getattr(episode, "dynamic_tracks", []) or []),
         )
 
     def consolidate_episode(self, episode: EpisodeData) -> SleepReport:
@@ -2613,6 +2645,29 @@ class DeepSleepConsolidator:
         space_id = int(episode.space_id)
         ts = float(episode.timestamp)
         prior_episodes = self._count_prior_episodes(space_id)
+
+        static_objs = [
+            obj for obj in filter_static_objects(episode.objects)
+            if not is_dynamic_p_stat(object_p_stat(obj))
+        ]
+        if getattr(episode, "dynamic_tracks", None):
+            self.world_state.save_tracks(episode.episode_id, space_id, episode.dynamic_tracks)
+        episode = EpisodeData(
+            episode_id=episode.episode_id,
+            space_id=episode.space_id,
+            timestamp=episode.timestamp,
+            objects=static_objs,
+            structure=episode.structure,
+            observed_bounds=episode.observed_bounds,
+            camera_trajectory=episode.camera_trajectory,
+            wall_xz=episode.wall_xz,
+            floor_xz=episode.floor_xz,
+            voxel_size_m=episode.voxel_size_m,
+            floor_y_world=episode.floor_y_world,
+            geometry_mode=episode.geometry_mode,
+            floor_level=episode.floor_level,
+            dynamic_tracks=list(getattr(episode, "dynamic_tracks", []) or []),
+        )
 
         existing = self.get_landmarks(space_id=space_id)
         ep, align_info = self._align_episode_frame(episode, existing=existing)
@@ -2815,6 +2870,8 @@ class DeepSleepConsolidator:
         mem_struct = self.get_space_structure(space_id)
         for oi, obj in enumerate(ep.objects):
             if oi in matched_objs:
+                continue
+            if is_dynamic_p_stat(object_p_stat(obj)):
                 continue
             if not self._is_landmark_supported(obj.xyz, ep, mem_struct=mem_struct):
                 pruned_noise += 1
