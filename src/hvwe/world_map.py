@@ -16,6 +16,8 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
+from .structure_primitives import compact_structure_fields
+
 CHI2_1, CHI2_2 = 9.0, 11.8          # 3 сигмы для 1 и 2 степеней свободы (статистика, не подгонка)
 LO_MAX, LO_USE = 6.0, 0.0           # логарифм шансов «стоит»: предел; с какого ориентир участвует в позе
 
@@ -604,13 +606,16 @@ class StructuralMap:
         """Export compact 2D XZ layers plus confirmed 3D wall/floor voxels."""
         walls = self.wall_footprint()
         floors = self.traversable_footprint()
+        compact = compact_structure_fields(
+            self.wall_voxels_xyz(), self.floor_voxels_xyz(), self.voxel_size
+        )
         return {
             "voxel_size_m": float(self.voxel_size),
             "floor_y_world": round(float(self.ground_y), 4),
             "wall_xz": [[round(float(x), 3), round(float(z), 3)] for x, z in walls],
             "floor_xz": [[round(float(x), 3), round(float(z), 3)] for x, z in floors],
-            "wall_xyz": self._round_xyz(self.wall_voxels_xyz()),
-            "floor_xyz": self._round_xyz(self.floor_voxels_xyz()),
+            "wall_segments": compact["wall_segments"],
+            "floor_polygons": compact["floor_polygons"],
         }
 
     def traversable_footprint(self) -> np.ndarray:
@@ -726,6 +731,9 @@ class StructuralMap:
             span_xz = [round(float(wmax[0] - wmin[0] + self.voxel_size), 3),
                        round(float(wmax[1] - wmin[1] + self.voxel_size), 3)]
         boxes = self.export_structural_boxes()
+        compact = compact_structure_fields(
+            self.wall_voxels_xyz(), self.floor_voxels_xyz(), self.voxel_size
+        )
         return {
             "voxel_size_m": self.voxel_size,
             "floor_y_world": round(float(self.ground_y), 4),
@@ -742,6 +750,6 @@ class StructuralMap:
             "structural_boxes_count": int(len(boxes)),
             "wall_xz": [[round(float(x), 3), round(float(z), 3)] for x, z in walls],
             "floor_xz": [[round(float(x), 3), round(float(z), 3)] for x, z in walk],
-            "wall_xyz": self._round_xyz(self.wall_voxels_xyz()),
-            "floor_xyz": self._round_xyz(self.floor_voxels_xyz()),
+            "wall_segments": compact["wall_segments"],
+            "floor_polygons": compact["floor_polygons"],
         }

@@ -308,6 +308,7 @@ class UnifiedEyes:
             "static_unlatched": 0,
             "tracker_switches_absorbed": 0,
             "confirmed_retired": 0,
+            "pruned_unsupported": 0,
         }
 
     # ------------------------------------------------------------------ pose & geometry
@@ -1126,6 +1127,8 @@ class UnifiedEyes:
             tr = self.tracks[oid]
             if not tr.confirmed:
                 continue
+            if not self._confirmed_track_supported(tr.kf.pos):
+                continue
             pos = tr.kf.pos
             vel = np.zeros(3, dtype=np.float64) if tr.is_static else tr.kf.vel
             sig = max(0.08, tr.kf.pos_sigma)
@@ -1179,13 +1182,40 @@ class UnifiedEyes:
             tr.kf.P = tr.kf.P * (k * k)
             tr.half_extents = tr.half_extents * k
 
+    def _confirmed_track_supported(self, pos_world: np.ndarray) -> bool:
+        """Keep confirmed objects near the walked trajectory or mapped structure."""
+        p = np.asarray(pos_world, dtype=np.float64).reshape(3)
+        radius = float(self.cfg.reliable_frustum_range_m)
+        has_context = False
+        if self.camera_trajectory:
+            has_context = True
+            cams = np.asarray([[c[1], c[2], c[3]] for c in self.camera_trajectory], dtype=np.float64)
+            if float(np.min(np.linalg.norm(cams - p[None, :], axis=1))) <= radius:
+                return True
+        walls = self.structure.wall_footprint()
+        floors = self.structure.traversable_footprint()
+        parts = [arr for arr in (walls, floors) if len(arr) > 0]
+        if parts:
+            has_context = True
+            cov = np.vstack(parts)
+            if float(np.min(np.linalg.norm(cov - p[[0, 2]][None, :], axis=1))) <= radius:
+                return True
+        return not has_context
+
     def confirmed_objects(self) -> List[Dict[str, Any]]:
         """All currently confirmed 3D objects in the primary WorldMap."""
-        return [
-            self._serialize_track(self.tracks[oid])
-            for oid in sorted(self.tracks)
-            if self.tracks[oid].confirmed
-        ]
+        out: List[Dict[str, Any]] = []
+        pruned = 0
+        for oid in sorted(self.tracks):
+            tr = self.tracks[oid]
+            if not tr.confirmed:
+                continue
+            if not self._confirmed_track_supported(tr.kf.pos):
+                pruned += 1
+                continue
+            out.append(self._serialize_track(tr))
+        self.stats["pruned_unsupported"] = int(pruned)
+        return out
 
     @staticmethod
     def _serialize_track(tr: WorldObjectTrack) -> Dict[str, Any]:
