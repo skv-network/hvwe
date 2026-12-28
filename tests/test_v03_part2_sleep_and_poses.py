@@ -1350,6 +1350,10 @@ def test_structural_map_2d_layer_export_and_scene_graph():
     assert sg["structure"]["wall_xz"] == layers["wall_xz"]
     assert sg["structure"]["floor_xz"] == layers["floor_xz"]
     assert math.isclose(sg["structure"]["floor_y_world"], -1.25, abs_tol=1e-4)
+    assert len(sg["structure"]["wall_xyz"]) >= 2
+    assert len(sg["structure"]["floor_xyz"]) >= 2
+    assert all(len(p) == 3 for p in sg["structure"]["wall_xyz"])
+    assert all(len(p) == 3 for p in sg["structure"]["floor_xyz"])
 
 
 def test_deep_sleep_structural_se2_recovery_with_doorway_and_partial_overlap(tmp_path: Path):

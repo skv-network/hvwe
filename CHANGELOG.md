@@ -28,7 +28,7 @@ Unified 3D Eyes, native 6-DoF ARKit/VIO/IMU pose ingestion, always-on structural
 ### Fixed
 
 - Accepted Bayesian Sleep `(delta, sigma)` calibrations are applied on the next Deep Sleep consolidation; rejected gates leave fusion unchanged.
-- Multi-floor room segmentation slices `wall_xz` / `floor_xz` per detected storey from that floor's camera frames, so overlapping XZ layouts stay separate and stairways still link.
+- Multi-floor room segmentation slices each storey from confirmed 3D `wall_xyz` / `floor_xyz` voxels exported in `scene_graph["structure"]`, so overlapping XZ layouts stay separate and stairways still link. 2D `wall_xz` / `floor_xz` remain for backward compatibility.
 - `static_unlatched` uses a size- and uncertainty-aware clustered displacement gate, so stationary furniture jitter stays latched while a sustained move still unlatches.
 - Live `hvwe-mcp` (`src/hvwe/mcp_server.py`) exposes `hvwe_get_rooms`, `hvwe_query_room`, `hvwe_rename_room`, and `hvwe_what_changed_in_room`. The stale `src/hvwe_adapters/mcp_server.py` duplicate is removed.
 

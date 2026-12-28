@@ -486,7 +486,6 @@ def slice_structure_for_floor_levels(
 
     vs = max(0.05, float(voxel_size_m))
     rad = max(float(radius_m), 4.0 * vs)
-    slack = max(vs, 0.25)
 
     def _select(pts: np.ndarray) -> Dict[int, np.ndarray]:
         if len(pts) == 0:
@@ -547,37 +546,104 @@ def extract_xyz_structure(episode: EpisodeData) -> Tuple[np.ndarray, np.ndarray]
     return wall, floor
 
 
+def _floor_planes_for_levels(
+    floor_xyz: np.ndarray,
+    levels: Sequence[Dict[str, Any]],
+    camera_trajectory: Optional[np.ndarray],
+    voxel_size_m: float,
+) -> List[float]:
+    """Estimate each storey's floor elevation from nearby floor voxels, else camera Y."""
+    from hvwe.room_topology import normalize_trajectory_txyz_yaw
+
+    traj = normalize_trajectory_txyz_yaw(camera_trajectory)
+    vs = max(0.05, float(voxel_size_m))
+    radius = max(2.5, 8.0 * vs)
+    planes: List[float] = []
+    for lv in levels:
+        plane = float(lv["y_mean"])
+        idx = [int(i) for i in (lv.get("frame_indices") or []) if 0 <= int(i) < len(traj)]
+        if len(floor_xyz) > 0 and idx:
+            cams = traj[np.asarray(idx, dtype=np.int64)][:, [1, 3]]
+            dist = _min_xz_dist_to_cameras(floor_xyz[:, [0, 2]], cams)
+            near = floor_xyz[dist <= radius]
+            if len(near) > 0:
+                plane = float(np.median(near[:, 1]))
+        planes.append(plane)
+    return planes
+
+
 def slice_xyz_structure_for_floor_levels(
     wall_xyz: np.ndarray,
     floor_xyz: np.ndarray,
     levels: Sequence[Dict[str, Any]],
     voxel_size_m: float,
+    camera_trajectory: Optional[np.ndarray] = None,
 ) -> Dict[int, Tuple[np.ndarray, np.ndarray]]:
     """Project each floor's own 3D wall/floor observations onto a private 2D slice."""
     vs = max(0.05, float(voxel_size_m))
-    y_means = [float(lv["y_mean"]) for lv in levels]
     out: Dict[int, Tuple[np.ndarray, np.ndarray]] = {}
     if not levels:
         return out
-    gap = 1.8
-    if len(y_means) >= 2:
-        gap = max(1.2, min(abs(y_means[i + 1] - y_means[i]) for i in range(len(y_means) - 1)))
-    max_dy = max(1.2, 0.55 * gap)
+    planes = _floor_planes_for_levels(floor_xyz, levels, camera_trajectory, vs)
+    plane_arr = np.asarray(planes, dtype=np.float64)
 
-    def _project(pts: np.ndarray, y_mean: float) -> np.ndarray:
+    def _project(pts: np.ndarray, plane: float) -> np.ndarray:
         if len(pts) == 0:
             return np.zeros((0, 2), dtype=np.float64)
-        dy = np.abs(pts[:, 1] - float(y_mean))
-        nearest = np.min(np.abs(pts[:, 1][:, None] - np.asarray(y_means, dtype=np.float64)[None, :]), axis=1)
-        keep = (dy <= max_dy) & (np.abs(dy - nearest) <= 1e-9)
+        dy = np.abs(pts[:, 1] - float(plane))
+        nearest = np.min(np.abs(pts[:, 1][:, None] - plane_arr[None, :]), axis=1)
+        keep = np.abs(dy - nearest) <= 1e-9
         xz = pts[keep][:, [0, 2]]
         return _dedup_xz(_clean_xz(xz), vs)
 
-    for lv in levels:
+    for lv, plane in zip(levels, planes):
         lid = int(lv["level"])
-        y_mean = float(lv["y_mean"])
-        out[lid] = (_project(wall_xyz, y_mean), _project(floor_xyz, y_mean))
+        out[lid] = (_project(wall_xyz, plane), _project(floor_xyz, plane))
     return out
+
+
+def episode_from_scene_graph(
+    scene_graph: Dict[str, Any],
+    episode_id: Optional[str] = None,
+    timestamp: Optional[float] = None,
+    space_id: Optional[int] = None,
+    geometry_mode: str = "pose_6dof",
+) -> EpisodeData:
+    """Build an EpisodeData from a UnifiedEyes / scene_graph export, keeping 3D structure."""
+    sg = dict(scene_graph or {})
+    st = sg.get("structure") if isinstance(sg.get("structure"), dict) else sg
+    objs: List[EpisodeObject] = []
+    raw_objs = sg.get("confirmed_objects")
+    if raw_objs is None:
+        raw_objs = [o for o in (sg.get("objects") or []) if not o.get("structural")]
+    for obj in raw_objs or []:
+        xyz = obj.get("xyz") or obj.get("pos") or [0.0, 0.0, 0.0]
+        size = obj.get("size") or [0.4, 0.4, 0.4]
+        objs.append(
+            EpisodeObject(
+                label=str(obj.get("label") or obj.get("name") or "object"),
+                xyz=np.asarray(xyz, dtype=np.float64),
+                size=np.asarray(size, dtype=np.float64),
+                sigma_m=float(obj.get("sigma_m", obj.get("uncertainty_m", 0.25)) or 0.25),
+                confidence=float(obj.get("confidence", 0.85) or 0.85),
+                obs_count=int(obj.get("hits", obj.get("obs_count", 1)) or 1),
+            )
+        )
+    traj = sg.get("camera_trajectory")
+    sid = int(space_id if space_id is not None else sg.get("space_id", 1) or 1)
+    return EpisodeData(
+        episode_id=str(episode_id or sg.get("episode_id") or "scene_graph"),
+        space_id=sid,
+        timestamp=float(time.time() if timestamp is None else timestamp),
+        objects=objs,
+        structure=st,
+        camera_trajectory=None if traj is None else np.asarray(traj, dtype=np.float64),
+        wall_xz=None if st.get("wall_xz") is None else np.asarray(st.get("wall_xz"), dtype=np.float64),
+        floor_xz=None if st.get("floor_xz") is None else np.asarray(st.get("floor_xz"), dtype=np.float64),
+        voxel_size_m=float(st.get("voxel_size_m", 0.2) or 0.2),
+        floor_y_world=None if st.get("floor_y_world") is None else float(st.get("floor_y_world")),
+        geometry_mode=str(sg.get("geometry_mode") or geometry_mode),
+    )
 
 
 class DeepSleepConsolidator:
@@ -1471,7 +1537,9 @@ class DeepSleepConsolidator:
             src_f = ep_f if len(ep_f) > 0 else st["floor_xz"]
             wall_xyz, floor_xyz = extract_xyz_structure(ep)
             if len(floor_xyz) > 0 or len(wall_xyz) > 0:
-                floor_slices = slice_xyz_structure_for_floor_levels(wall_xyz, floor_xyz, levels, vs)
+                floor_slices = slice_xyz_structure_for_floor_levels(
+                    wall_xyz, floor_xyz, levels, vs, camera_trajectory=ep.camera_trajectory
+                )
             else:
                 floor_slices = slice_structure_for_floor_levels(
                     src_w,
@@ -1688,15 +1756,24 @@ class DeepSleepConsolidator:
         )
 
         new_structure = episode.structure
-        if isinstance(episode.structure, dict):
-            new_structure = dict(episode.structure)
+        if hasattr(episode.structure, "summary") and not isinstance(episode.structure, dict):
+            new_structure = episode.structure.summary()
+        if isinstance(new_structure, dict):
+            new_structure = dict(new_structure)
+            nested = new_structure.get("structure")
+            targets = [new_structure]
+            if isinstance(nested, dict):
+                nested = dict(nested)
+                new_structure["structure"] = nested
+                targets.append(nested)
             if not is_identity:
-                for key in ("wall_xyz", "floor_xyz"):
-                    pts = _as_xyz(new_structure.get(key))
-                    if len(pts) == 0:
-                        continue
-                    xz = pts[:, [0, 2]] @ R.T + t_xz[None, :]
-                    new_structure[key] = np.stack([xz[:, 0], pts[:, 1] + float(dy), xz[:, 1]], axis=1)
+                for target in targets:
+                    for key in ("wall_xyz", "floor_xyz"):
+                        pts = _as_xyz(target.get(key))
+                        if len(pts) == 0:
+                            continue
+                        xz = pts[:, [0, 2]] @ R.T + t_xz[None, :]
+                        target[key] = np.stack([xz[:, 0], pts[:, 1] + float(dy), xz[:, 1]], axis=1)
         elif not is_identity:
             new_structure = None
 
@@ -2865,4 +2942,5 @@ __all__ = [
     "AlignmentInfo",
     "SleepReport",
     "DeepSleepConsolidator",
+    "episode_from_scene_graph",
 ]
