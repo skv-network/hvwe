@@ -2,6 +2,17 @@
 
 All notable changes to HVWE are documented in this file.
 
+## [0.4.0] — unreleased
+
+### Added
+
+- Compact structural primitives in `scene_graph.json`: `wall_segments` (2D line + `y_min..y_max`) and `floor_polygons` (2D contour + height). Legacy raw `wall_xyz` / `floor_xyz` still load.
+- Spatial support gate for landmarks: distant / unsupported outliers are rejected and counted in `pruned_noise`.
+
+### Changed
+
+- `StructuralMap.summary()` / `export_2d_layers()` serialize compact primitives instead of raw voxel lists.
+
 ## [0.3.0] — 2026-12-25
 
 Unified 3D Eyes, native 6-DoF ARKit/VIO/IMU pose ingestion, always-on structural geometry, Deep Sleep multi-visit consolidation, Multi-Room Persistent Topology, and Block 2 Bayesian Sleep calibration.

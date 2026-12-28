@@ -17,6 +17,13 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
+from .structure_primitives import (
+    structure_source,
+    transform_structure_geometry,
+    xz_from_structure_dict,
+    xyz_from_structure_dict,
+)
+
 
 @dataclass
 class DeepSleepConfig:
@@ -415,15 +422,16 @@ def _extract_episode_structure(
     st = episode.structure
     if st is not None:
         if isinstance(st, dict):
-            src = st.get("structure") if ("wall_xz" not in st and isinstance(st.get("structure"), dict)) else st
+            src = structure_source(st) or st
             if "voxel_size_m" in src and src["voxel_size_m"] is not None:
                 vs = max(0.05, float(src["voxel_size_m"]))
             if floor_y is None and src.get("floor_y_world") is not None:
                 floor_y = float(src["floor_y_world"])
-            if wall_raw is None and src.get("wall_xz") is not None:
-                wall_raw = src["wall_xz"]
-            if floor_raw is None and src.get("floor_xz") is not None:
-                floor_raw = src["floor_xz"]
+            derived_wall, derived_floor = xz_from_structure_dict(src, vs)
+            if wall_raw is None and derived_wall is not None:
+                wall_raw = derived_wall
+            if floor_raw is None and derived_floor is not None:
+                floor_raw = derived_floor
         else:
             if hasattr(st, "voxel_size"):
                 vs = max(0.05, float(getattr(st, "voxel_size")))
@@ -527,10 +535,9 @@ def extract_xyz_structure(episode: EpisodeData) -> Tuple[np.ndarray, np.ndarray]
     if st is None:
         return wall, floor
     if isinstance(st, dict):
-        src = st.get("structure") if ("wall_xyz" not in st and isinstance(st.get("structure"), dict)) else st
-        wall = _as_xyz(src.get("wall_xyz"))
-        floor = _as_xyz(src.get("floor_xyz"))
-        return wall, floor
+        src = structure_source(st) or st
+        vs = float(src.get("voxel_size_m", 0.2) or 0.2)
+        return xyz_from_structure_dict(src, vs)
     vs = float(getattr(st, "voxel_size", getattr(st, "voxel_size_m", 0.2)) or 0.2)
     if hasattr(st, "_confirmed_keys"):
         wall_keys = list(st._confirmed_keys(surface="wall")) + list(st._confirmed_keys(surface="structure"))
@@ -1768,12 +1775,7 @@ class DeepSleepConsolidator:
                 targets.append(nested)
             if not is_identity:
                 for target in targets:
-                    for key in ("wall_xyz", "floor_xyz"):
-                        pts = _as_xyz(target.get(key))
-                        if len(pts) == 0:
-                            continue
-                        xz = pts[:, [0, 2]] @ R.T + t_xz[None, :]
-                        target[key] = np.stack([xz[:, 0], pts[:, 1] + float(dy), xz[:, 1]], axis=1)
+                    transform_structure_geometry(target, R, t_xz, float(dy))
         elif not is_identity:
             new_structure = None
 
@@ -2398,6 +2400,77 @@ class DeepSleepConsolidator:
         # No coverage info provided -> unseen = unobserved (zero absence penalty)
         return False
 
+    def _support_radius_m(self) -> float:
+        return float(self.config.visibility_radius_m)
+
+    def _position_supported_by_xz(
+        self,
+        pos_world: np.ndarray,
+        wall_xz: np.ndarray,
+        floor_xz: np.ndarray,
+        radius_m: float,
+    ) -> bool:
+        parts = [arr for arr in (wall_xz, floor_xz) if arr is not None and len(arr) > 0]
+        if not parts:
+            return False
+        cov = np.vstack(parts)
+        dist = float(np.min(np.linalg.norm(cov - pos_world[[0, 2]][None, :], axis=1)))
+        return dist <= float(radius_m)
+
+    def _is_landmark_supported(
+        self,
+        pos_world: np.ndarray,
+        episode: EpisodeData,
+        mem_struct: Optional[Dict[str, Any]] = None,
+    ) -> bool:
+        """True when a landmark is near observed structure, cameras, bounds, or memory."""
+        p = np.asarray(pos_world, dtype=np.float64).reshape(3)
+        radius = self._support_radius_m()
+        has_context = False
+
+        ep_wall, ep_floor, _vs, _fy = _extract_episode_structure(episode)
+        if len(ep_wall) > 0 or len(ep_floor) > 0:
+            has_context = True
+            if self._position_supported_by_xz(p, ep_wall, ep_floor, radius):
+                return True
+
+        if episode.camera_trajectory is not None:
+            from hvwe.room_topology import normalize_trajectory_txyz_yaw
+
+            traj = normalize_trajectory_txyz_yaw(episode.camera_trajectory)
+            if len(traj) > 0:
+                has_context = True
+                dist = float(np.min(np.linalg.norm(traj[:, 1:4] - p[None, :], axis=1)))
+                if dist <= radius:
+                    return True
+
+        if episode.observed_bounds is not None:
+            has_context = True
+            bmin = np.asarray(episode.observed_bounds[0], dtype=np.float64).reshape(3)
+            bmax = np.asarray(episode.observed_bounds[1], dtype=np.float64).reshape(3)
+            pad = float(self.config.coverage_dilation_m)
+            if np.all(p >= (bmin - pad)) and np.all(p <= (bmax + pad)):
+                return True
+
+        if mem_struct is not None:
+            mem_wall = mem_struct.get("wall_xz")
+            mem_floor = mem_struct.get("floor_xz")
+            if (mem_wall is not None and len(mem_wall) > 0) or (mem_floor is not None and len(mem_floor) > 0):
+                has_context = True
+                if self._position_supported_by_xz(
+                    p,
+                    np.asarray(mem_wall if mem_wall is not None else [], dtype=np.float64).reshape(-1, 2)
+                    if mem_wall is not None and len(mem_wall) > 0
+                    else np.zeros((0, 2)),
+                    np.asarray(mem_floor if mem_floor is not None else [], dtype=np.float64).reshape(-1, 2)
+                    if mem_floor is not None and len(mem_floor) > 0
+                    else np.zeros((0, 2)),
+                    radius,
+                ):
+                    return True
+
+        return not has_context
+
     def _classify_permanence(self, lm: ConsolidatedLandmark) -> str:
         """Purely evidence-driven permanence classification from Beta(1, 1) accumulators."""
         cfg = self.config
@@ -2738,8 +2811,13 @@ class DeepSleepConsolidator:
         # 4. Remaining unmatched incoming objects -> create new landmarks
         created_lms: List[ConsolidatedLandmark] = []
         added_delta: Dict[str, Any] = {}
+        pruned_noise = 0
+        mem_struct = self.get_space_structure(space_id)
         for oi, obj in enumerate(ep.objects):
             if oi in matched_objs:
+                continue
+            if not self._is_landmark_supported(obj.xyz, ep, mem_struct=mem_struct):
+                pruned_noise += 1
                 continue
             lid = f"lm_{space_id}_{uuid.uuid4().hex[:10]}"
             emb = None
@@ -2783,9 +2861,8 @@ class DeepSleepConsolidator:
                     }
                 )
 
-        # 5. Classify permanence, prune transient ghosts, distill priors, persist
+        # 5. Classify permanence, prune transient ghosts / unsupported outliers, persist
         all_lms = existing + created_lms
-        pruned_noise = 0
         promoted_priors = 0
         removed_ids: List[str] = []
         surviving: List[ConsolidatedLandmark] = []
@@ -2799,7 +2876,10 @@ class DeepSleepConsolidator:
                 and lm.visits_absent >= cfg.prune_transient_min_absent
                 and lm.moved_count == 0
             )
-            if is_transient_ghost:
+            is_unsupported_outlier = not self._is_landmark_supported(
+                lm.xyz, ep, mem_struct=mem_struct
+            )
+            if is_transient_ghost or is_unsupported_outlier:
                 self._delete_landmark(lm.landmark_id)
                 removed_ids.append(lm.landmark_id)
                 pruned_noise += 1

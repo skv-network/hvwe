@@ -313,8 +313,10 @@ def test_multifloor_scene_graph_export_recovers_overlapping_floors():
     sg = eyes.export_scene_graph(space_id=1)
 
     assert "wall_xz" in sg["structure"] and "floor_xz" in sg["structure"]
-    assert len(sg["structure"]["wall_xyz"]) > 0
-    assert len(sg["structure"]["floor_xyz"]) > 0
+    assert len(sg["structure"]["wall_segments"]) > 0
+    assert len(sg["structure"]["floor_polygons"]) > 0
+    assert "wall_xyz" not in sg["structure"]
+    assert "floor_xyz" not in sg["structure"]
 
     ep = episode_from_scene_graph(sg, episode_id="export_2floor", timestamp=1.0)
     wall_xyz, floor_xyz = extract_xyz_structure(ep)
