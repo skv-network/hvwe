@@ -9,6 +9,7 @@ All notable changes to HVWE are documented in this file.
 - Compact structural primitives in `scene_graph.json`: `wall_segments` (2D line + `y_min..y_max`) and `floor_polygons` (2D contour + height). Legacy raw `wall_xyz` / `floor_xyz` still load.
 - Spatial support gate for landmarks: distant / unsupported outliers are rejected and counted in `pruned_noise`.
 - Gate #1 `world_state.py`: kinematic `p_stat`, 3D `DynamicTrack` forecasts, SE(2) immunity to moving agents, and Bayesian Sleep `sigma_v` calibration on held-out 0.5–1.0 s forecast NLL.
+- Frame-consistent `p_stat`: motion is scored only inside the current alignment epoch, `rescale()` re-expresses track history, and objects that settle back to static leave `dynamic_tracks`.
 
 ### Changed
 

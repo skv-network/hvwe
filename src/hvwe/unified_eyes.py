@@ -33,12 +33,14 @@ from .staticness import SPRT_UP, StaticnessModel, phys_max, speed_llr
 from .world_map import StructuralMap
 from .world_state import (
     DEFAULT_SIGMA_V,
+    P_STAT_ANCHOR,
     DynamicTrack,
+    current_alignment_epoch,
+    frame_consistent_displacement_m,
     is_dynamic_p_stat,
     mask_points_near_dynamics,
     pose_sigma_m,
     stationarity_probability,
-    world_displacement_m,
 )
 
 
@@ -205,6 +207,8 @@ class WorldObjectTrack:
     displaced_count: int = 0
     static_anchor_pos: Optional[np.ndarray] = None
     p_stat: float = 0.72
+    dynamic_latched: bool = False
+    static_recover: int = 0
 
     @property
     def label(self) -> str:
@@ -1193,6 +1197,19 @@ class UnifiedEyes:
             tr.kf.x = tr.kf.x * k
             tr.kf.P = tr.kf.P * (k * k)
             tr.half_extents = tr.half_extents * k
+            tr.pos_history = deque(
+                ((t, np.asarray(p, dtype=np.float64) * k) for t, p in tr.pos_history),
+                maxlen=tr.pos_history.maxlen,
+            )
+            if tr.static_anchor_pos is not None:
+                tr.static_anchor_pos = np.asarray(tr.static_anchor_pos, dtype=np.float64) * k
+        for dyn in self.dynamic_tracks.values():
+            dyn.x = dyn.x * k
+            dyn.P = dyn.P * (k * k)
+            dyn.half_extents = dyn.half_extents * k
+            for sample in dyn.samples:
+                sample["xyz"] = [float(v) * k for v in sample.get("xyz") or [0.0, 0.0, 0.0]]
+                sample["vel"] = [float(v) * k for v in sample.get("vel") or [0.0, 0.0, 0.0]]
 
     def _confirmed_track_supported(self, pos_world: np.ndarray) -> bool:
         """Keep confirmed objects near the walked trajectory or mapped structure."""
@@ -1216,15 +1233,27 @@ class UnifiedEyes:
 
     def _track_p_stat(self, tr: WorldObjectTrack) -> float:
         positions = [p for _, p in tr.pos_history]
-        disp = world_displacement_m(positions)
+        epoch = current_alignment_epoch(positions)
+        disp = frame_consistent_displacement_m(positions)
         sig = pose_sigma_m(self._cam_jitter_m, tr.kf.pos_sigma)
-        return stationarity_probability(disp, sig, n_obs=len(positions))
+        return stationarity_probability(disp, sig, n_obs=len(epoch))
 
     def _refresh_dynamic_tracks(self, t: float, dt: float) -> None:
         live: Set[int] = set()
         for oid, tr in self.tracks.items():
             tr.p_stat = float(self._track_p_stat(tr))
-            if not tr.confirmed or not is_dynamic_p_stat(tr.p_stat):
+            if not tr.confirmed:
+                tr.dynamic_latched = False
+                tr.static_recover = 0
+                continue
+            if is_dynamic_p_stat(tr.p_stat):
+                tr.dynamic_latched = True
+                tr.static_recover = 0
+            elif tr.p_stat >= P_STAT_ANCHOR:
+                tr.static_recover += 1
+                if tr.static_recover >= 2:
+                    tr.dynamic_latched = False
+            if not tr.dynamic_latched:
                 continue
             live.add(int(oid))
             dyn = self.dynamic_tracks.get(int(oid))
@@ -1239,13 +1268,8 @@ class UnifiedEyes:
                 dyn.update(tr.kf.pos, meas_sigma=max(0.08, tr.kf.pos_sigma), timestamp=t)
             dyn.p_stat = float(tr.p_stat)
             dyn.label = tr.label
-        for oid, dyn in list(self.dynamic_tracks.items()):
-            if oid in live:
-                continue
-            if oid in self.tracks and self.tracks[oid].confirmed:
-                dyn.coast(max(1e-3, dt), timestamp=t)
-                dyn.p_stat = float(self.tracks[oid].p_stat)
-            else:
+        for oid in list(self.dynamic_tracks):
+            if oid not in live:
                 self.dynamic_tracks.pop(oid, None)
 
     def _mask_dynamic_surface(

@@ -19,6 +19,8 @@ P_STAT_ANCHOR = 0.95
 P_STAT_DYNAMIC = 0.50
 SIGMA_POSE_FLOOR_M = 0.06
 DISP_SIGMA_K = 3.0
+DISP_FLOOR_M = 0.40
+FRAME_JUMP_M = 0.80
 DEFAULT_SIGMA_V = 1.25
 MIN_SIGMA_V, MAX_SIGMA_V = 0.08, 4.0
 FORECAST_HORIZON_S = 0.50
@@ -37,7 +39,7 @@ def pose_sigma_m(*sigmas: float) -> float:
 
 
 def displacement_gate_m(sigma_pose: float) -> float:
-    return float(DISP_SIGMA_K * pose_sigma_m(sigma_pose))
+    return float(max(DISP_FLOOR_M, DISP_SIGMA_K * pose_sigma_m(sigma_pose)))
 
 
 def world_displacement_m(positions: Sequence[np.ndarray]) -> float:
@@ -46,6 +48,46 @@ def world_displacement_m(positions: Sequence[np.ndarray]) -> float:
     arr = np.asarray(positions, dtype=np.float64).reshape(-1, 3)
     span = arr.max(axis=0) - arr.min(axis=0)
     return float(max(float(np.linalg.norm(arr[-1] - arr[0])), float(np.linalg.norm(span))))
+
+
+def current_alignment_epoch(
+    positions: Sequence[np.ndarray],
+    jump_m: float = FRAME_JUMP_M,
+) -> List[np.ndarray]:
+    """Keep only the latest contiguous epoch; a >jump_m step starts a new frame."""
+    if positions is None or len(positions) == 0:
+        return []
+    arr = [np.asarray(p, dtype=np.float64).reshape(3) for p in positions]
+    start = 0
+    gate = max(0.25, float(jump_m))
+    for i in range(1, len(arr)):
+        if float(np.linalg.norm(arr[i] - arr[i - 1])) > gate:
+            start = i
+    return arr[start:]
+
+
+def robust_displacement_m(positions: Sequence[np.ndarray]) -> float:
+    """Median-to-median displacement, resistant to a single depth outlier."""
+    if positions is None or len(positions) < 2:
+        return 0.0
+    arr = np.asarray(positions, dtype=np.float64).reshape(-1, 3)
+    k = 1 if len(arr) < 4 else min(3, len(arr) // 2)
+    p0 = np.median(arr[:k], axis=0)
+    p1 = np.median(arr[-k:], axis=0)
+    return float(np.linalg.norm(p1 - p0))
+
+
+def frame_consistent_displacement_m(positions: Sequence[np.ndarray]) -> float:
+    """Motion evidence inside the current alignment epoch only."""
+    epoch = current_alignment_epoch(positions)
+    if len(epoch) < 2:
+        return 0.0
+    return robust_displacement_m(epoch)
+
+
+def transform_positions(positions: Sequence[np.ndarray], scale: float = 1.0) -> List[np.ndarray]:
+    k = float(scale)
+    return [np.asarray(p, dtype=np.float64).reshape(3) * k for p in positions]
 
 
 def stationarity_probability(displacement_m: float, sigma_pose: float, n_obs: int = 2) -> float:

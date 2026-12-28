@@ -18,6 +18,7 @@ from hvwe.world_state import (
     DEFAULT_SIGMA_V,
     DynamicTrack,
     displacement_gate_m,
+    frame_consistent_displacement_m,
     is_dynamic_p_stat,
     place_persistence,
     stationarity_probability,
@@ -226,3 +227,98 @@ def test_gate1_empty_then_walking_agents_se2_no_phantoms_and_sigma_v():
     assert gate.sigma_v < DEFAULT_SIGMA_V
     if gate.forecast_err_baseline > 0.0:
         assert gate.forecast_err_candidate <= gate.forecast_err_baseline + 1e-6
+
+
+def _step_static_then(eyes, xyz, t, R, T, cam_h, jump=None):
+    pos = np.asarray(xyz if jump is None else jump, dtype=np.float64)
+    pc = _world_to_cam(pos.reshape(1, 3), R, T, cam_h)[0]
+    eyes.step(
+        FramePacket(
+            timestamp=t,
+            detections=[
+                Detection3D(
+                    label="cabinet",
+                    center_cam=pc,
+                    half_extents=np.array([0.30, 0.40, 0.25]),
+                    confidence=0.93,
+                    track_hint=21,
+                    uncertainty_m=0.08,
+                )
+            ],
+            camera_pose_world=(R, np.array([T[0], T[1], cam_h])),
+        )
+    )
+
+
+def test_frame_jump_does_not_mark_static_object_dynamic():
+    eyes = UnifiedEyes(config=UnifiedEyesConfig(fps=5.0, confirm_frames=3, confirm_prob=0.60, min_det_conf=0.20))
+    R = _rot2(0.0)
+    T = np.array([1.4, 1.2], dtype=np.float64)
+    cam_h = 1.45
+    home = np.array([0.8, 0.7, 1.6], dtype=np.float64)
+    for i in range(10):
+        _step_static_then(eyes, home, i * 0.2, R, T, cam_h)
+    jumped = home + np.array([4.5, 0.0, -3.2])
+    for i in range(10, 18):
+        _step_static_then(eyes, home, i * 0.2, R, T, cam_h, jump=jumped)
+    confirmed = eyes.confirmed_objects()
+    assert confirmed, "static cabinet should stay confirmed across the frame jump"
+    cab = confirmed[0]
+    assert float(cab["p_stat"]) > 0.95
+    assert eyes.dynamic_tracks == {}
+    hist = [p for _, p in next(iter(eyes.tracks.values())).pos_history]
+    assert frame_consistent_displacement_m(hist) < displacement_gate_m(0.08)
+
+
+def test_true_motion_still_flips_to_dynamic_and_can_recover():
+    eyes = UnifiedEyes(config=UnifiedEyesConfig(fps=5.0, confirm_frames=3, confirm_prob=0.60, min_det_conf=0.20))
+    R = _rot2(0.0)
+    T = np.array([1.4, 1.2], dtype=np.float64)
+    cam_h = 1.45
+    for i in range(8):
+        pos = np.array([0.6 + 0.16 * i, 0.85, 2.2], dtype=np.float64)
+        pc = _world_to_cam(pos.reshape(1, 3), R, T, cam_h)[0]
+        eyes.step(
+            FramePacket(
+                timestamp=i * 0.2,
+                detections=[
+                    Detection3D(
+                        label="walker",
+                        center_cam=pc,
+                        half_extents=np.array([0.22, 0.45, 0.18]),
+                        confidence=0.94,
+                        track_hint=7,
+                        uncertainty_m=0.07,
+                    )
+                ],
+                camera_pose_world=(R, np.array([T[0], T[1], cam_h])),
+            )
+        )
+    confirmed = eyes.confirmed_objects()
+    assert confirmed
+    assert float(confirmed[0]["p_stat"]) < 0.5
+    assert len(eyes.dynamic_tracks) == 1
+
+    rest = np.array([0.6 + 0.16 * 7, 0.85, 2.2], dtype=np.float64)
+    for i in range(8, 28):
+        pc = _world_to_cam(rest.reshape(1, 3), R, T, cam_h)[0]
+        eyes.step(
+            FramePacket(
+                timestamp=i * 0.2,
+                detections=[
+                    Detection3D(
+                        label="walker",
+                        center_cam=pc,
+                        half_extents=np.array([0.22, 0.45, 0.18]),
+                        confidence=0.94,
+                        track_hint=7,
+                        uncertainty_m=0.07,
+                    )
+                ],
+                camera_pose_world=(R, np.array([T[0], T[1], cam_h])),
+            )
+        )
+    confirmed = eyes.confirmed_objects()
+    assert confirmed
+    assert float(confirmed[0]["p_stat"]) > 0.95
+    assert eyes.dynamic_tracks == {}
