@@ -139,6 +139,7 @@ class CalibrationGateResult:
     forecast_nll_candidate: float = 0.0
     forecast_err_baseline: float = 0.0
     forecast_err_candidate: float = 0.0
+    sigma_v_reason: str = ""
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -156,6 +157,7 @@ class CalibrationGateResult:
             "forecast_nll_candidate": round(float(self.forecast_nll_candidate), 5),
             "forecast_err_baseline": round(float(self.forecast_err_baseline), 5),
             "forecast_err_candidate": round(float(self.forecast_err_candidate), 5),
+            "sigma_v_reason": str(self.sigma_v_reason),
         }
 
 
@@ -525,6 +527,7 @@ class BayesianSleepCalibrator:
                 forecast_nll_candidate=float(motion["candidate_nll"]),
                 forecast_err_baseline=float(motion["baseline_err"]),
                 forecast_err_candidate=float(motion["candidate_err"]),
+                sigma_v_reason=str(motion.get("reason") or ""),
             )
 
         candidate_cals = (
@@ -550,6 +553,7 @@ class BayesianSleepCalibrator:
                 forecast_nll_candidate=float(motion["candidate_nll"]),
                 forecast_err_baseline=float(motion["baseline_err"]),
                 forecast_err_candidate=float(motion["candidate_err"]),
+                sigma_v_reason=str(motion.get("reason") or ""),
             )
 
         # Equal-weight mean across visits
@@ -649,6 +653,7 @@ class BayesianSleepCalibrator:
             forecast_nll_candidate=float(motion["candidate_nll"]),
             forecast_err_baseline=float(motion["baseline_err"]),
             forecast_err_candidate=float(motion["candidate_err"]),
+            sigma_v_reason=str(motion.get("reason") or ""),
         )
 
     def _collect_dynamic_tracks(self, raw_episodes: Sequence[EpisodeData]) -> List[Dict[str, Any]]:

@@ -33,14 +33,11 @@ from .staticness import SPRT_UP, StaticnessModel, phys_max, speed_llr
 from .world_map import StructuralMap
 from .world_state import (
     DEFAULT_SIGMA_V,
-    P_STAT_ANCHOR,
     DynamicTrack,
-    current_alignment_epoch,
-    frame_consistent_displacement_m,
+    imm_static_update,
     is_dynamic_p_stat,
     mask_points_near_dynamics,
     pose_sigma_m,
-    stationarity_probability,
 )
 
 
@@ -207,8 +204,8 @@ class WorldObjectTrack:
     displaced_count: int = 0
     static_anchor_pos: Optional[np.ndarray] = None
     p_stat: float = 0.72
-    dynamic_latched: bool = False
-    static_recover: int = 0
+    imm_prev_pos: Optional[np.ndarray] = None
+    imm_vel: Optional[np.ndarray] = None
 
     @property
     def label(self) -> str:
@@ -813,9 +810,19 @@ class UnifiedEyes:
         innov = tr.kf.update(det["pos_w"], eff_sigma)
         innov_norm = float(np.linalg.norm(innov))
         tr.residuals.append(innov_norm)
-        # Stationarity uses the filtered pose. Raw detector / ID-switch spikes
-        # must not enter motion evidence.
-        tr.pos_history.append((t, tr.kf.pos.copy()))
+        tr.pos_history.append((t, det["pos_w"].copy()))
+        z = np.asarray(det["pos_w"], dtype=np.float64).reshape(3)
+        prev_pos = tr.imm_prev_pos if tr.imm_prev_pos is not None else tr.kf.pos.copy()
+        prev_vel = tr.imm_vel if tr.imm_vel is not None else np.zeros(3)
+        dt_imm = max(1e-3, t - tr.t_last_seen)
+        tr.p_stat = imm_static_update(
+            tr.p_stat,
+            z - prev_pos,
+            z - (prev_pos + prev_vel * dt_imm),
+            pose_sigma_m(eff_sigma, tr.kf.pos_sigma),
+            hits=tr.hits + 1,
+        )
+        tr.imm_vel = (tr.kf.pos - prev_pos) / dt_imm
 
         # Robust EMA for 3D half-extents & metadata
         alpha_sz = 0.25 if tr.confirmed else 0.40
@@ -1058,6 +1065,7 @@ class UnifiedEyes:
 
         # 1. Predict primary 3D WorldMap forward before integrating new measurements
         for tr in self.tracks.values():
+            tr.imm_prev_pos = tr.kf.pos.copy()
             d_tr = max(0.0, t - tr.t_last_step)
             if d_tr > 0.0:
                 if tr.confirmed and tr.is_static:
@@ -1233,29 +1241,10 @@ class UnifiedEyes:
                 return True
         return not has_context
 
-    def _track_p_stat(self, tr: WorldObjectTrack) -> float:
-        positions = [p for _, p in tr.pos_history]
-        epoch = current_alignment_epoch(positions)
-        disp = frame_consistent_displacement_m(positions)
-        sig = pose_sigma_m(self._cam_jitter_m, tr.kf.pos_sigma)
-        return stationarity_probability(disp, sig, n_obs=len(epoch))
-
     def _refresh_dynamic_tracks(self, t: float, dt: float) -> None:
         live: Set[int] = set()
         for oid, tr in self.tracks.items():
-            tr.p_stat = float(self._track_p_stat(tr))
-            if not tr.confirmed:
-                tr.dynamic_latched = False
-                tr.static_recover = 0
-                continue
-            if is_dynamic_p_stat(tr.p_stat):
-                tr.dynamic_latched = True
-                tr.static_recover = 0
-            elif tr.p_stat >= P_STAT_ANCHOR:
-                tr.static_recover += 1
-                if tr.static_recover >= 2:
-                    tr.dynamic_latched = False
-            if not tr.dynamic_latched:
+            if not tr.confirmed or not is_dynamic_p_stat(tr.p_stat):
                 continue
             live.add(int(oid))
             dyn = self.dynamic_tracks.get(int(oid))

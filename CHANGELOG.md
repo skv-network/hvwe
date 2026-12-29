@@ -10,7 +10,7 @@ All notable changes to HVWE are documented in this file.
 - Spatial support gate for landmarks: distant / unsupported outliers are rejected and counted in `pruned_noise`.
 - Gate #1 `world_state.py`: kinematic `p_stat`, 3D `DynamicTrack` forecasts, SE(2) immunity to moving agents, and Bayesian Sleep `sigma_v` calibration on held-out 0.5–1.0 s forecast NLL.
 - Frame-consistent `p_stat`: motion is scored only inside the current alignment epoch, `rescale()` re-expresses track history, and objects that settle back to static leave `dynamic_tracks`.
-- `p_stat` history now stores the filtered track pose, so detector / ID-switch spikes are not treated as object motion. Bayesian Sleep reports `insufficient_forecast_pairs` when no 0.5–1.0 s held-out pairs exist.
+- `p_stat` is a read-only IMM-lite posterior of the static vs constant-velocity models on filtered innovations. Tracking history stays the raw `be90161` path so world-state scoring cannot change the object set. Sleep results expose `sigma_v_reason`, including `insufficient_forecast_pairs`.
 
 ### Changed
 

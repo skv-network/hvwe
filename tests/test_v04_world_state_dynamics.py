@@ -16,9 +16,10 @@ from hvwe.deep_sleep import (
 from hvwe.unified_eyes import Detection3D, FramePacket, UnifiedEyes, UnifiedEyesConfig
 from hvwe.world_state import (
     DEFAULT_SIGMA_V,
+    P_STAT_PRIOR,
     DynamicTrack,
     displacement_gate_m,
-    frame_consistent_displacement_m,
+    imm_static_update,
     is_dynamic_p_stat,
     place_persistence,
     stationarity_probability,
@@ -266,8 +267,7 @@ def test_frame_jump_does_not_mark_static_object_dynamic():
     cab = confirmed[0]
     assert float(cab["p_stat"]) > 0.95
     assert eyes.dynamic_tracks == {}
-    hist = [p for _, p in next(iter(eyes.tracks.values())).pos_history]
-    assert frame_consistent_displacement_m(hist) < displacement_gate_m(0.08)
+    assert float(cab["p_stat"]) >= P_STAT_PRIOR - 0.05
 
 
 def test_true_motion_still_flips_to_dynamic_and_can_recover():
@@ -322,6 +322,106 @@ def test_true_motion_still_flips_to_dynamic_and_can_recover():
     assert confirmed
     assert float(confirmed[0]["p_stat"]) > 0.95
     assert eyes.dynamic_tracks == {}
+
+
+def test_p_stat_is_read_only_and_cannot_change_object_ids():
+    cfg = UnifiedEyesConfig(fps=5.0, confirm_frames=3, confirm_prob=0.60, min_det_conf=0.20)
+    R = _rot2(0.0)
+    T = np.array([1.4, 1.2], dtype=np.float64)
+    cam_h = 1.45
+    home = np.array([0.9, 0.75, 2.1], dtype=np.float64)
+
+    def run(disable_refresh: bool):
+        eyes = UnifiedEyes(config=cfg)
+        if disable_refresh:
+            eyes._refresh_dynamic_tracks = lambda t, dt: None  # type: ignore[method-assign]
+        for i in range(10):
+            pc = _world_to_cam(home.reshape(1, 3), R, T, cam_h)[0]
+            eyes.step(
+                FramePacket(
+                    timestamp=i * 0.2,
+                    detections=[
+                        Detection3D(
+                            label="cabinet",
+                            center_cam=pc,
+                            half_extents=np.array([0.30, 0.40, 0.25]),
+                            confidence=0.93,
+                            track_hint=21,
+                            uncertainty_m=0.08,
+                        )
+                    ],
+                    camera_pose_world=(R, np.array([T[0], T[1], cam_h])),
+                )
+            )
+        objs = eyes.confirmed_objects()
+        return [(o["obj_id"], o["label"], tuple(o["xyz"])) for o in objs], sorted(eyes.tracks)
+
+    a, ids_a = run(False)
+    b, ids_b = run(True)
+    assert a == b
+    assert ids_a == ids_b
+
+
+def test_young_track_stays_near_prior():
+    p = imm_static_update(P_STAT_PRIOR, np.array([0.4, 0.0, 0.0]), np.array([0.4, 0.0, 0.0]), 0.08, hits=2)
+    assert abs(p - P_STAT_PRIOR) < 1e-9
+    eyes = UnifiedEyes(config=UnifiedEyesConfig(fps=5.0, confirm_frames=3, confirm_prob=0.60, min_det_conf=0.20))
+    R = _rot2(0.0)
+    T = np.array([1.4, 1.2], dtype=np.float64)
+    cam_h = 1.45
+    home = np.array([0.9, 0.75, 2.1], dtype=np.float64)
+    pc = _world_to_cam(home.reshape(1, 3), R, T, cam_h)[0]
+    eyes.step(
+        FramePacket(
+            timestamp=0.0,
+            detections=[
+                Detection3D(
+                    label="cup",
+                    center_cam=pc,
+                    half_extents=np.array([0.06, 0.08, 0.06]),
+                    confidence=0.9,
+                    track_hint=3,
+                    uncertainty_m=0.08,
+                )
+            ],
+            camera_pose_world=(R, np.array([T[0], T[1], cam_h])),
+        )
+    )
+    tr = next(iter(eyes.tracks.values()))
+    assert abs(float(tr.p_stat) - P_STAT_PRIOR) < 1e-6
+
+
+def test_hand_moved_object_goes_dynamic_neighbours_stay_static():
+    eyes = UnifiedEyes(config=UnifiedEyesConfig(fps=5.0, confirm_frames=3, confirm_prob=0.60, min_det_conf=0.20))
+    R = _rot2(0.0)
+    T = np.array([1.4, 1.2], dtype=np.float64)
+    cam_h = 1.45
+    kettle = np.array([0.7, 0.85, 2.2], dtype=np.float64)
+    cup = np.array([1.3, 0.80, 2.3], dtype=np.float64)
+    for i in range(14):
+        kpos = kettle + np.array([0.18 * max(0, i - 5), 0.0, 0.0])
+        dets = []
+        for pos, hint, half, label in (
+            (kpos, 1, np.array([0.10, 0.14, 0.10]), "kettle"),
+            (cup, 2, np.array([0.06, 0.08, 0.06]), "cup"),
+        ):
+            dets.append(
+                Detection3D(
+                    label=label,
+                    center_cam=_world_to_cam(pos.reshape(1, 3), R, T, cam_h)[0],
+                    half_extents=half,
+                    confidence=0.93,
+                    track_hint=hint,
+                    uncertainty_m=0.07,
+                )
+            )
+        eyes.step(FramePacket(timestamp=i * 0.2, detections=dets, camera_pose_world=(R, np.array([T[0], T[1], cam_h]))))
+    by_label = {o["label"]: o for o in eyes.confirmed_objects()}
+    assert "kettle" in by_label and "cup" in by_label
+    assert float(by_label["kettle"]["p_stat"]) < 0.5
+    assert float(by_label["cup"]["p_stat"]) > 0.5
+    assert any(tr.label == "kettle" for tr in eyes.dynamic_tracks.values())
+    assert all(tr.label != "cup" for tr in eyes.dynamic_tracks.values())
 
 
 def test_raw_detection_spike_does_not_flip_static_track():

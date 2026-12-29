@@ -17,10 +17,12 @@ import numpy as np
 
 P_STAT_ANCHOR = 0.95
 P_STAT_DYNAMIC = 0.50
+P_STAT_PRIOR = 0.72
 SIGMA_POSE_FLOOR_M = 0.06
 DISP_SIGMA_K = 3.0
 DISP_FLOOR_M = 0.40
 FRAME_JUMP_M = 0.80
+IMM_OUTLIER_K = 8.0
 DEFAULT_SIGMA_V = 1.25
 MIN_SIGMA_V, MAX_SIGMA_V = 0.08, 4.0
 FORECAST_HORIZON_S = 0.50
@@ -88,6 +90,39 @@ def frame_consistent_displacement_m(positions: Sequence[np.ndarray]) -> float:
 def transform_positions(positions: Sequence[np.ndarray], scale: float = 1.0) -> List[np.ndarray]:
     k = float(scale)
     return [np.asarray(p, dtype=np.float64).reshape(3) * k for p in positions]
+
+
+def imm_static_update(
+    p_prev: float,
+    innov_static: np.ndarray,
+    innov_cv: np.ndarray,
+    sigma_m: float,
+    hits: int = 3,
+) -> float:
+    """IMM-lite posterior of the static model from static vs CV innovations.
+
+    Young tracks stay near ``P_STAT_PRIOR``. If neither model explains the
+    measurement, the previous posterior is kept so a frame jump is not motion.
+    """
+    p = float(np.clip(p_prev if p_prev is not None else P_STAT_PRIOR, 1e-3, 1.0 - 1e-3))
+    if int(hits) < 3:
+        return float(P_STAT_PRIOR)
+    sig = max(0.05, float(sigma_m))
+    ins = np.asarray(innov_static, dtype=np.float64).reshape(3)
+    inc = np.asarray(innov_cv, dtype=np.float64).reshape(3)
+    ns = float(np.linalg.norm(ins))
+    nc = float(np.linalg.norm(inc))
+    if min(ns, nc) > IMM_OUTLIER_K * sig:
+        return p
+    s2 = sig * sig
+    ls = math.exp(-0.5 * float(np.dot(ins, ins)) / s2)
+    lc = math.exp(-0.5 * float(np.dot(inc, inc)) / s2)
+    if abs(ns - nc) <= 0.5 * sig:
+        lc *= 0.45
+    den = p * ls + (1.0 - p) * lc
+    if den <= 1e-18:
+        return p
+    return float(np.clip((p * ls) / den, 1e-3, 1.0 - 1e-3))
 
 
 def stationarity_probability(displacement_m: float, sigma_pose: float, n_obs: int = 2) -> float:
