@@ -624,6 +624,8 @@ _DEPTH_KF_TRANS_M = float(E('HVWE_DEPTH_KF_TRANS_M', str(DEFAULT_DEPTH_KF_TRANS_
 _DEPTH_KF_ROT_DEG = float(E('HVWE_DEPTH_KF_ROT_DEG', str(DEFAULT_DEPTH_KF_ROT_DEG)))
 _DEPTH_KF_MAX_DT_S = float(E('HVWE_DEPTH_KF_MAX_DT_S', str(DEFAULT_DEPTH_KF_MAX_DT_S)))
 _last_depth_R, _last_depth_t, _last_depth_time = None, None, None
+_last_depth_T_wc = None
+_depth_fresh = False
 D = None
 depth_keyframes = 0
 depth_skipped = 0
@@ -728,12 +730,14 @@ try:
                 if _run_depth_kf:
                     D = depth(rgb) if scale == 1.0 else (depth(rgb) * scale)
                     depth_keyframes += 1
+                    _depth_fresh = True
                     if _ext_is_6dof and _cam_pose_override is not None:
                         _last_depth_R = np.asarray(_cam_pose_override[0], dtype=np.float64).copy()
                         _last_depth_t = np.asarray(_cam_pose_override[1], dtype=np.float64).copy()
                         _last_depth_time = float(t)
                     timing['depth'] += time.time() - a; a = time.time()
                 else:
+                    _depth_fresh = False
                     depth_skipped += 1
                 ob = orr.boxes
                 ab = ob.xyxy.cpu().numpy() if ob is not None and len(ob) else np.zeros((0, 4))
@@ -977,9 +981,9 @@ try:
                             cam_R=unified.cam_R, cam_T=unified.cam_T, cam_h=float(unified.cam_h),
                         )
                         _K = np.array([[float(FT), 0.0, float(CX)], [0.0, float(FT), float(CY)], [0.0, 0.0, 1.0]], dtype=np.float64)
-                        _frame_pack = pack_observation_for_npz(
-                            np.zeros((0, 3), dtype=np.float64), D, _T_wc, _K,
-                        )
+                        if _depth_fresh:
+                            _last_depth_T_wc = np.asarray(_T_wc, dtype=np.float64).copy()
+                        _T_depth = _T_wc if _depth_fresh or _last_depth_T_wc is None else _last_depth_T_wc
                         _pose_row = {
                             't': float(t),
                             'cam_R': np.asarray(unified.cam_R, dtype=np.float64).reshape(-1),
@@ -987,10 +991,14 @@ try:
                             'cam_h': float(unified.cam_h),
                             'cam_R3': None if unified.cam_R3 is None else np.asarray(unified.cam_R3, dtype=np.float64).reshape(-1),
                             'cam_T3': None if unified.cam_T3 is None else np.asarray(unified.cam_T3, dtype=np.float64).reshape(-1),
-                            'depth_th': _frame_pack['depth_th'],
-                            'T_cam_w': _frame_pack['T_cam_w'],
-                            'K_th': _frame_pack['K_th'],
                         }
+                        if _depth_fresh and D is not None:
+                            _frame_pack = pack_observation_for_npz(
+                                np.zeros((0, 3), dtype=np.float64), D, _T_wc, _K,
+                            )
+                            _pose_row['depth_th'] = _frame_pack['depth_th']
+                            _pose_row['T_cam_w'] = _frame_pack['T_cam_w']
+                            _pose_row['K_th'] = _frame_pack['K_th']
                         if not dets_3d:
                             OBS_DUMP.append({**_pose_row, 'label': '', 'conf': 0.0, 'track_id': -2,
                                              'bbox': np.zeros(4, np.float32), 'center_cam': np.zeros(3, np.float32),
@@ -1003,8 +1011,8 @@ try:
                             if str(_det.label) == 'person' and _det.bbox_2d is not None:
                                 _emb = embed_crop(frame, _det.bbox_2d)
                             _bbox = _det.bbox_2d if _det.bbox_2d is not None else (0, 0, 0, 0)
-                            _pts = lift_bbox_points(D, _bbox, _K, _T_wc)
-                            _vox = pack_observation_for_npz(_pts, D, _T_wc, _K)['vox_ijk']
+                            _pts = lift_bbox_points(D, _bbox, _K, _T_depth)
+                            _vox = pack_observation_for_npz(_pts, D, _T_depth, _K)['vox_ijk']
                             OBS_DUMP.append({
                                 **_pose_row,
                                 'label': str(_det.label),

@@ -3010,6 +3010,7 @@ class DeepSleepConsolidator:
                 "xyz": [round(float(x), 4) for x in lm.xyz],
                 "moved": True,
             }
+            self._save_landmark_voxels(lm.landmark_id, obj)
 
         # 2b. Geometry-only fallback: ONLY when aligned, unique 1-to-1 unmatched same-label pair
         #     in same space, AND old position was observed empty.
@@ -3081,6 +3082,7 @@ class DeepSleepConsolidator:
                             "xyz": [round(float(x), 4) for x in lm.xyz],
                             "moved": True,
                         }
+                        self._save_landmark_voxels(lm.landmark_id, obj)
 
         matched_lms |= moved_lms
         matched_objs |= moved_objs

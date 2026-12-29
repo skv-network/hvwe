@@ -201,9 +201,60 @@ def downsample_depth(depth_hw: np.ndarray, thumb_wh: Tuple[int, int] = CFG.thumb
     h, w = depth.shape
     if (w, h) == (tw, th):
         return depth.astype(np.float32)
-    ys = np.clip(np.round(np.linspace(0, h - 1, th)).astype(np.int32), 0, h - 1)
-    xs = np.clip(np.round(np.linspace(0, w - 1, tw)).astype(np.int32), 0, w - 1)
+    ys = np.clip((((np.arange(th) + 0.5) * (h / float(th)) - 0.5).round()).astype(np.int32), 0, h - 1)
+    xs = np.clip((((np.arange(tw) + 0.5) * (w / float(tw)) - 0.5).round()).astype(np.int32), 0, w - 1)
     return depth[ys][:, xs].astype(np.float32)
+
+
+def _finite_depths(vals: np.ndarray) -> np.ndarray:
+    z = np.asarray(vals, dtype=np.float64).reshape(-1)
+    return z[np.isfinite(z) & (z > CFG.min_depth_m)]
+
+
+def foreground_depth_ref(depth_hw: np.ndarray, bbox: Sequence[float], mask: Optional[np.ndarray] = None) -> Optional[float]:
+    """Robust foreground depth from the inner core of a box, optionally masked."""
+    depth = np.asarray(depth_hw, dtype=np.float64)
+    h, w = depth.shape
+    x1, y1, x2, y2 = [float(v) for v in bbox]
+    u0 = int(np.clip(np.floor(min(x1, x2)), 0, w - 1))
+    u1 = int(np.clip(np.ceil(max(x1, x2)), 0, w - 1))
+    v0 = int(np.clip(np.floor(min(y1, y2)), 0, h - 1))
+    v1 = int(np.clip(np.ceil(max(y1, y2)), 0, h - 1))
+    if u1 <= u0 or v1 <= v0:
+        return None
+    bw = max(1, u1 - u0)
+    bh = max(1, v1 - v0)
+    iu0 = int(np.clip(round(u0 + 0.225 * bw), 0, w - 1))
+    iu1 = int(np.clip(round(u1 - 0.225 * bw), 0, w - 1))
+    iv0 = int(np.clip(round(v0 + 0.225 * bh), 0, h - 1))
+    iv1 = int(np.clip(round(v1 - 0.225 * bh), 0, h - 1))
+    if iu1 <= iu0:
+        iu0, iu1 = u0, u1
+    if iv1 <= iv0:
+        iv0, iv1 = v0, v1
+    core = depth[iv0 : iv1 + 1, iu0 : iu1 + 1]
+    if mask is not None:
+        m = np.asarray(mask)
+        if m.shape[:2] == depth.shape:
+            core_m = m[iv0 : iv1 + 1, iu0 : iu1 + 1].astype(bool)
+            core = np.where(core_m, core, np.nan)
+    vals = _finite_depths(core)
+    if vals.size == 0:
+        box = depth[v0 : v1 + 1, u0 : u1 + 1]
+        if mask is not None and np.asarray(mask).shape[:2] == depth.shape:
+            box = np.where(np.asarray(mask)[v0 : v1 + 1, u0 : u1 + 1].astype(bool), box, np.nan)
+        vals = _finite_depths(box)
+    if vals.size == 0:
+        return None
+    return float(np.percentile(vals, 35.0))
+
+
+def foreground_depth_band(z_ref: float) -> Tuple[float, float]:
+    """Scale-aware near/far gates around the foreground reference depth."""
+    z = max(CFG.min_depth_m, float(z_ref))
+    near = max(0.20, 0.15 * z)
+    far = min(1.20, max(0.35, 0.25 * z))
+    return float(z - near), float(z + far)
 
 
 def lift_bbox_points(
@@ -213,8 +264,13 @@ def lift_bbox_points(
     T_world_cam: np.ndarray,
     stride: int = 2,
     max_points: int = 2048,
+    mask: Optional[np.ndarray] = None,
 ) -> np.ndarray:
-    """Depth-masked 3D points of a 2D box, in world coordinates (y up)."""
+    """Depth-masked 3D points of a 2D box, in world coordinates (y up).
+
+    Background pixels inside the box are dropped by an optional mask and by a
+    foreground depth band around the inner-core reference depth.
+    """
     depth = np.asarray(depth_hw, dtype=np.float64)
     h, w = depth.shape
     x1, y1, x2, y2 = [float(v) for v in bbox]
@@ -230,6 +286,14 @@ def lift_bbox_points(
     uu, vv = np.meshgrid(us, vs)
     z = depth[vv, uu]
     ok = np.isfinite(z) & (z > CFG.min_depth_m)
+    if mask is not None:
+        m = np.asarray(mask)
+        if m.shape[:2] == depth.shape:
+            ok &= m[vv, uu].astype(bool)
+    z_ref = foreground_depth_ref(depth, bbox, mask=mask)
+    if z_ref is not None:
+        z_lo, z_hi = foreground_depth_band(z_ref)
+        ok &= (z >= z_lo) & (z <= z_hi)
     if not np.any(ok):
         return np.zeros((0, 3), dtype=np.float64)
     uu = uu[ok].astype(np.float64)

@@ -11,8 +11,11 @@ from hvwe.voxel_world import (
     VoxelObject,
     assign_support_graph,
     compute_vacated_fraction,
+    downsample_depth,
+    lift_bbox_points,
     merge_fragmented_objects,
     pack_observation_for_npz,
+    points_to_voxels,
     score_moved_probability,
     se2_dy_matrix,
     suppress_supported_moves,
@@ -173,3 +176,42 @@ def test_pack_roundtrip_and_aligned_vacated(tmp_path: Path):
     )
     assert 0.0 <= f2 <= 1.0
     assert CFG.p_moved_min == 0.35
+
+
+def test_bbox_foreground_filter_rejects_wall_and_keeps_move():
+    h, w = 96, 128
+    depth = np.full((h, w), 3.5, dtype=np.float32)
+    yy, xx = np.mgrid[0:h, 0:w]
+    ellipse = ((xx - 64.0) / 18.0) ** 2 + ((yy - 48.0) / 22.0) ** 2 <= 1.0
+    depth[ellipse] = 1.5
+    bbox = (40.0, 20.0, 88.0, 76.0)
+    K = np.array([[80.0, 0.0, 64.0], [0.0, 80.0, 48.0], [0.0, 0.0, 1.0]], dtype=np.float64)
+    T = np.eye(4, dtype=np.float64)
+    pts = lift_bbox_points(depth, bbox, K, T, stride=1)
+    assert len(pts) > 20
+    assert float(np.max(pts[:, 2])) < 2.2
+    assert float(np.mean(pts[:, 2] > 2.5)) == 0.0
+
+    old_vox = {(int(a), int(b), int(c)) for a, b, c in points_to_voxels(pts)}
+    new_pts = pts + np.array([0.64, 0.0, 0.0])
+    new_vox = {(int(a), int(b), int(c)) for a, b, c in points_to_voxels(new_pts)}
+    old = _obj(1, "cup", old_vox, _dino(4))
+    new = _obj(2, "cup", new_vox, _dino(4))
+
+    tw, th = 64, 48
+    depth_v2 = np.full((h, w), 3.5, dtype=np.float32)
+    packed = pack_observation_for_npz(pts, depth_v2, T, K, thumb_wh=(tw, th))
+    frames = [{"depth_th": packed["depth_th"], "T_cam_w": packed["T_cam_w"], "K_th": packed["K_th"]}]
+    score = score_moved_probability(old, new, frames)
+    assert score["f_vacated"] >= 0.85
+    assert score["p_moved"] >= 0.35
+
+
+def test_downsample_depth_uses_pixel_centers():
+    h, w = 96, 128
+    depth = np.arange(h * w, dtype=np.float32).reshape(h, w)
+    thumb = downsample_depth(depth, (64, 48))
+    assert thumb.shape == (48, 64)
+    ys = np.clip((((np.arange(48) + 0.5) * (h / 48.0) - 0.5).round()).astype(int), 0, h - 1)
+    xs = np.clip((((np.arange(64) + 0.5) * (w / 64.0) - 0.5).round()).astype(int), 0, w - 1)
+    assert np.allclose(thumb, depth[ys][:, xs])
