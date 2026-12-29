@@ -73,6 +73,7 @@ class DeepSleepConfig:
     struct_min_score: float = 0.35
     struct_coarse_yaw_step_deg: float = 4.0
     struct_top_k_peaks: int = 8
+    p_moved_min: float = 0.35
 
 
 @dataclass
@@ -118,6 +119,7 @@ class EpisodeData:
     geometry_mode: str = "pose_6dof"
     floor_level: Optional[int] = None
     dynamic_tracks: List[Dict[str, Any]] = field(default_factory=list)
+    visit_frames: List[Dict[str, Any]] = field(default_factory=list)
 
 
 @dataclass
@@ -705,7 +707,13 @@ def episode_from_scene_graph(
                 confidence=float(obj.get("confidence", 0.85) or 0.85),
                 obs_count=int(obj.get("hits", obj.get("obs_count", 1)) or 1),
                 visual_emb=None if obj.get("essence_vector") is None else np.asarray(obj.get("essence_vector"), dtype=np.float64),
-                metadata={"p_stat": float(p_stat)},
+                metadata={
+                    "p_stat": float(p_stat),
+                    "support_id": int(obj.get("support_id", 0) or 0),
+                    "voxel_ijk": obj.get("voxel_ijk") or [],
+                    "n_voxels": int(obj.get("n_voxels", 0) or 0),
+                    "obj_id": int(obj.get("obj_id", 0) or 0),
+                },
             )
         )
     traj = sg.get("camera_trajectory")
@@ -723,6 +731,7 @@ def episode_from_scene_graph(
         floor_y_world=None if st.get("floor_y_world") is None else float(st.get("floor_y_world")),
         geometry_mode=str(sg.get("geometry_mode") or geometry_mode),
         dynamic_tracks=list(sg.get("dynamic_tracks") or []),
+        visit_frames=list(sg.get("visit_frames") or []),
     )
 
 
@@ -742,6 +751,86 @@ class DeepSleepConsolidator:
         self.config = config or DeepSleepConfig()
         self._init_schema()
         self.world_state = WorldStateStore(self.conn)
+        self._landmark_voxels: Dict[str, Dict[str, Any]] = {}
+        self._last_align = None
+        self._init_voxel_schema()
+
+    def _init_voxel_schema(self) -> None:
+        self.conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS deep_sleep_landmark_voxels (
+                landmark_id TEXT PRIMARY KEY,
+                support_id  INTEGER NOT NULL,
+                voxel_json  TEXT NOT NULL
+            )
+            """
+        )
+        self.conn.commit()
+        for lid, support_id, voxel_json in self.conn.execute(
+            "SELECT landmark_id, support_id, voxel_json FROM deep_sleep_landmark_voxels"
+        ):
+            try:
+                ijk = json.loads(voxel_json)
+            except Exception:
+                ijk = []
+            self._landmark_voxels[str(lid)] = {"support_id": int(support_id), "voxel_ijk": ijk}
+
+    def _save_landmark_voxels(self, landmark_id: str, obj: EpisodeObject) -> None:
+        ijk = list((obj.metadata or {}).get("voxel_ijk") or [])
+        support_id = int((obj.metadata or {}).get("support_id", 0) or 0)
+        if not ijk and landmark_id in self._landmark_voxels:
+            return
+        self._landmark_voxels[str(landmark_id)] = {"support_id": support_id, "voxel_ijk": ijk}
+        self.conn.execute(
+            "INSERT OR REPLACE INTO deep_sleep_landmark_voxels VALUES (?,?,?)",
+            (str(landmark_id), int(support_id), json.dumps(ijk)),
+        )
+
+    def _voxel_pair_ready(self, lm: ConsolidatedLandmark, obj: EpisodeObject, frames: Sequence[Any]) -> bool:
+        old = (self._landmark_voxels.get(lm.landmark_id) or {}).get("voxel_ijk") or []
+        new = (obj.metadata or {}).get("voxel_ijk") or []
+        return bool(old) and bool(new) and bool(frames)
+
+    def _score_voxel_move(
+        self,
+        lm: ConsolidatedLandmark,
+        obj: EpisodeObject,
+        frames: Sequence[Any],
+        align_info: AlignmentInfo,
+    ) -> Optional[Dict[str, float]]:
+        if not self._voxel_pair_ready(lm, obj, frames):
+            return None
+        from .voxel_world import VoxelObject, score_moved_probability
+
+        old_sum = self._landmark_voxels.get(lm.landmark_id) or {}
+        old_obj = VoxelObject(
+            obj_id=0,
+            cls_name=lm.label,
+            dinov2=lm.visual_emb,
+            voxels={tuple(int(x) for x in row) for row in (old_sum.get("voxel_ijk") or [])},
+            voxel_hits={},
+            support_id=int(old_sum.get("support_id", 0) or 0),
+        )
+        new_ijk = (obj.metadata or {}).get("voxel_ijk") or []
+        new_obj = VoxelObject(
+            obj_id=1,
+            cls_name=obj.label,
+            dinov2=obj.visual_emb,
+            voxels={tuple(int(x) for x in row) for row in new_ijk},
+            voxel_hits={},
+            support_id=int((obj.metadata or {}).get("support_id", 0) or 0),
+        )
+        # After alignment the episode is in the map frame. Visit-2 depth stays
+        # in the raw Visit-2 frame, so invert the accepted SE(2)+dy.
+        T_map_to_visit2 = None
+        if align_info is not None and align_info.status in ("aligned",):
+            T_map_to_visit2 = {
+                "yaw_deg": float(align_info.yaw_deg),
+                "tx": float(align_info.tx),
+                "tz": float(align_info.tz),
+                "dy": float(align_info.dy),
+            }
+        return score_moved_probability(old_obj, new_obj, frames, T_map_to_visit2=T_map_to_visit2)
 
     def _init_schema(self) -> None:
         self.conn.execute(
@@ -1768,6 +1857,13 @@ class DeepSleepConsolidator:
         for obj in episode.objects:
             xz_new = R @ obj.xyz[[0, 2]] + t_xz
             xyz_new = np.array([float(xz_new[0]), float(obj.xyz[1]) + float(dy), float(xz_new[1])], dtype=np.float64)
+            meta = dict(obj.metadata)
+            if meta.get("voxel_ijk"):
+                from .voxel_world import se2_dy_matrix, transform_voxels
+                T = se2_dy_matrix(R, t_xz, float(dy))
+                moved = transform_voxels(meta.get("voxel_ijk"), T)
+                meta["voxel_ijk"] = [list(k) for k in sorted(moved)]
+                meta["n_voxels"] = len(moved)
             new_objs.append(
                 EpisodeObject(
                     label=obj.label,
@@ -1778,7 +1874,7 @@ class DeepSleepConsolidator:
                     obs_count=obj.obs_count,
                     visual_emb=obj.visual_emb.copy() if obj.visual_emb is not None else None,
                     external_ref=obj.external_ref,
-                    metadata=dict(obj.metadata),
+                    metadata=meta,
                 )
             )
 
@@ -1870,6 +1966,7 @@ class DeepSleepConsolidator:
             dynamic_tracks=transform_dynamic_tracks(
                 getattr(episode, "dynamic_tracks", []) or [], R, t_xz, float(dy)
             ),
+            visit_frames=list(getattr(episode, "visit_frames", []) or []),
         )
 
     def _align_structural_se2(
@@ -2613,6 +2710,16 @@ class DeepSleepConsolidator:
         lm.stability_alpha += 1.0
         lm.last_seen_ts = float(ts)
         lm.status = "active"
+        old = self._landmark_voxels.get(lm.landmark_id) or {"voxel_ijk": [], "support_id": 0}
+        new_ijk = list((obj.metadata or {}).get("voxel_ijk") or [])
+        if new_ijk:
+            merged = {tuple(int(x) for x in row) for row in (old.get("voxel_ijk") or [])}
+            merged |= {tuple(int(x) for x in row) for row in new_ijk}
+            support_id = int((obj.metadata or {}).get("support_id", old.get("support_id", 0)) or 0)
+            self._save_landmark_voxels(
+                lm.landmark_id,
+                EpisodeObject(lm.label, lm.xyz, metadata={"voxel_ijk": [list(k) for k in sorted(merged)], "support_id": support_id}),
+            )
 
     def _distill_prior(self, lm: ConsolidatedLandmark) -> bool:
         if self.property_memory is None or not self.config.distill_to_property_memory:
@@ -2696,6 +2803,7 @@ class DeepSleepConsolidator:
             geometry_mode=episode.geometry_mode,
             floor_level=episode.floor_level,
             dynamic_tracks=list(getattr(episode, "dynamic_tracks", []) or []),
+            visit_frames=list(getattr(episode, "visit_frames", []) or []),
         )
 
     def consolidate_episode(self, episode: EpisodeData) -> SleepReport:
@@ -2727,10 +2835,12 @@ class DeepSleepConsolidator:
             geometry_mode=episode.geometry_mode,
             floor_level=episode.floor_level,
             dynamic_tracks=list(getattr(episode, "dynamic_tracks", []) or []),
+            visit_frames=list(getattr(episode, "visit_frames", []) or []),
         )
 
         existing = self.get_landmarks(space_id=space_id)
         ep, align_info = self._align_episode_frame(episode, existing=existing)
+        self._last_align = align_info
         is_unaligned = align_info.status == "unaligned"
         if not is_unaligned:
             ep = self._apply_accepted_calibration(ep)
@@ -2778,7 +2888,10 @@ class DeepSleepConsolidator:
                 width = max(_horiz_width(lm.size), _horiz_width(obj.size))
                 static_tol = _static_tol(cfg, 0.0, width)
                 iou = _xz_iou(lm.xyz, lm.size, obj.xyz, obj.size)
-                if dist < static_tol or (iou > cfg.move_iou_static and dist < static_tol):
+                voxel_ready = self._voxel_pair_ready(lm, obj, getattr(ep, "visit_frames", []) or [])
+                if voxel_ready:
+                    pairs.append((li, oi))
+                elif dist < static_tol or (iou > cfg.move_iou_static and dist < static_tol):
                     pairs.append((li, oi))
                 elif (
                     dist <= cfg.moved_max_geom_dist_m
@@ -2799,7 +2912,11 @@ class DeepSleepConsolidator:
             width = max(_horiz_width(lm.size), _horiz_width(obj.size))
             static_tol = _static_tol(cfg, 0.0, width)
             iou = _xz_iou(lm.xyz, lm.size, obj.xyz, obj.size)
-            if dist >= static_tol:
+            voxel_score = self._score_voxel_move(lm, obj, getattr(ep, "visit_frames", []) or [], align_info)
+            is_moved = dist >= static_tol
+            if voxel_score is not None:
+                is_moved = float(voxel_score["p_moved"]) >= float(cfg.p_moved_min)
+            if is_moved:
                 moved_lms.add(li)
                 moved_objs.add(oi)
                 old_xyz = lm.xyz.copy()
@@ -2809,19 +2926,23 @@ class DeepSleepConsolidator:
                 lm.visits_seen += 1
                 lm.last_seen_ts = ts
                 lm.status = "moved"
-                preserved_anomalies.append({
+                anom = {
                     "kind": "MOVED_LANDMARK",
                     "landmark_id": lm.landmark_id,
                     "label": lm.label,
                     "from_xyz": [round(float(x), 4) for x in old_xyz],
                     "to_xyz": [round(float(x), 4) for x in lm.xyz],
                     "shift_m": round(dist, 4),
-                })
+                }
+                if voxel_score is not None:
+                    anom.update({k: round(float(voxel_score[k]), 4) for k in ("p_moved", "f_vacated", "f_new_space", "dino_cos")})
+                preserved_anomalies.append(anom)
                 updated_delta[lm.landmark_id] = {
                     "label": lm.label,
                     "xyz": [round(float(x), 4) for x in lm.xyz],
                     "moved": True,
                 }
+                self._save_landmark_voxels(lm.landmark_id, obj)
                 continue
             self._fuse_landmark(lm, obj, ts)
             merged_count += 1
@@ -2856,10 +2977,13 @@ class DeepSleepConsolidator:
         for neg_sim, li, oi in emb_pairs:
             if li in moved_lms or oi in moved_objs:
                 continue
-            moved_lms.add(li)
-            moved_objs.add(oi)
             lm = existing[li]
             obj = ep.objects[oi]
+            voxel_score = self._score_voxel_move(lm, obj, getattr(ep, "visit_frames", []) or [], align_info)
+            if voxel_score is not None and float(voxel_score["p_moved"]) < float(cfg.p_moved_min):
+                continue
+            moved_lms.add(li)
+            moved_objs.add(oi)
             old_xyz = lm.xyz.copy()
             shift_m = float(np.linalg.norm(obj.xyz - old_xyz))
             lm.xyz = obj.xyz.copy()
@@ -2927,6 +3051,9 @@ class DeepSleepConsolidator:
                         if lm.visual_emb is not None and obj.visual_emb is not None and _cosine_sim(lm.visual_emb, obj.visual_emb) < cfg.moved_fallback_cos_thresh:
                             continue
                         if li in moved_lms or oi in moved_objs:
+                            continue
+                        voxel_score = self._score_voxel_move(lm, obj, getattr(ep, "visit_frames", []) or [], align_info)
+                        if voxel_score is not None and float(voxel_score["p_moved"]) < float(cfg.p_moved_min):
                             continue
                         moved_lms.add(li)
                         moved_objs.add(oi)
@@ -3019,6 +3146,7 @@ class DeepSleepConsolidator:
                 status="active",
             )
             created_lms.append(new_lm)
+            self._save_landmark_voxels(lid, obj)
             added_delta[lid] = {
                 "label": new_lm.label,
                 "xyz": [round(float(x), 4) for x in new_lm.xyz],
@@ -3059,6 +3187,12 @@ class DeepSleepConsolidator:
                 continue
 
             self._upsert_landmark(lm)
+            if lm.landmark_id in self._landmark_voxels:
+                rec = self._landmark_voxels[lm.landmark_id]
+                self.conn.execute(
+                    "INSERT OR REPLACE INTO deep_sleep_landmark_voxels VALUES (?,?,?)",
+                    (lm.landmark_id, int(rec.get("support_id", 0) or 0), json.dumps(rec.get("voxel_ijk") or [])),
+                )
             surviving.append(lm)
             if lm.permanence != prev_perm and lm.permanence in ("static_landmark", "movable"):
                 promoted_priors += 1

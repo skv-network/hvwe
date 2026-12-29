@@ -971,6 +971,15 @@ try:
                             'points': np.zeros((0, 3), np.float32) if _surf_arr is None else np.asarray(_surf_arr, dtype=np.float32),
                             'labels': list(_surf_lbls),
                         })
+                        from hvwe.voxel_world import lift_bbox_points, pack_observation_for_npz, pose_to_T_world_cam
+                        _T_wc = pose_to_T_world_cam(
+                            cam_R3=unified.cam_R3, cam_T3=unified.cam_T3,
+                            cam_R=unified.cam_R, cam_T=unified.cam_T, cam_h=float(unified.cam_h),
+                        )
+                        _K = np.array([[float(FT), 0.0, float(CX)], [0.0, float(FT), float(CY)], [0.0, 0.0, 1.0]], dtype=np.float64)
+                        _frame_pack = pack_observation_for_npz(
+                            np.zeros((0, 3), dtype=np.float64), D, _T_wc, _K,
+                        )
                         _pose_row = {
                             't': float(t),
                             'cam_R': np.asarray(unified.cam_R, dtype=np.float64).reshape(-1),
@@ -978,18 +987,24 @@ try:
                             'cam_h': float(unified.cam_h),
                             'cam_R3': None if unified.cam_R3 is None else np.asarray(unified.cam_R3, dtype=np.float64).reshape(-1),
                             'cam_T3': None if unified.cam_T3 is None else np.asarray(unified.cam_T3, dtype=np.float64).reshape(-1),
+                            'depth_th': _frame_pack['depth_th'],
+                            'T_cam_w': _frame_pack['T_cam_w'],
+                            'K_th': _frame_pack['K_th'],
                         }
                         if not dets_3d:
                             OBS_DUMP.append({**_pose_row, 'label': '', 'conf': 0.0, 'track_id': -2,
                                              'bbox': np.zeros(4, np.float32), 'center_cam': np.zeros(3, np.float32),
                                              'xyz': np.zeros(3, np.float32), 'extent': np.zeros(3, np.float32),
-                                             'sigma': 0.0, 'embedding': None})
+                                             'sigma': 0.0, 'embedding': None, 'vox_ijk': np.zeros((0, 3), np.int16)})
                         for _det in dets_3d:
                             _xyz = unified.cam_to_world(np.asarray(_det.center_cam, dtype=np.float64).reshape(1, 3))[0]
                             _sig = None if _det.essence_vector is None else np.asarray(_det.essence_vector, dtype=np.float32).reshape(-1)
                             _emb = _sig
                             if str(_det.label) == 'person' and _det.bbox_2d is not None:
                                 _emb = embed_crop(frame, _det.bbox_2d)
+                            _bbox = _det.bbox_2d if _det.bbox_2d is not None else (0, 0, 0, 0)
+                            _pts = lift_bbox_points(D, _bbox, _K, _T_wc)
+                            _vox = pack_observation_for_npz(_pts, D, _T_wc, _K)['vox_ijk']
                             OBS_DUMP.append({
                                 **_pose_row,
                                 'label': str(_det.label),
@@ -1002,6 +1017,7 @@ try:
                                 'sigma': float(_det.uncertainty_m),
                                 'embedding': _emb,
                                 'person_signature': _sig if str(_det.label) == 'person' else None,
+                                'vox_ijk': _vox,
                             })
                     outp = _u_step['confirmed_pulses']
                 if not CFG['eyes_only']:

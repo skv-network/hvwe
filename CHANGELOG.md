@@ -2,6 +2,14 @@
 
 All notable changes to HVWE are documented in this file.
 
+## [0.4.5] — unreleased
+
+### Added
+
+- `voxel_world.py`: 8-cm accumulated object footprints, fragment merge, ray-through `f_vacated`, `p_moved = f_new_space * f_vacated * DINOv2`, and a minimal `support_id` graph.
+- Observation dumps store per-object `int16` voxels and one `64x48` `float16` depth thumbnail per frame. Older dumps without those fields still replay.
+- Cross-session moves use `p_moved >= 0.35` when both visits carry voxel footprints and Visit-2 depth. Within-session `MOVED` requires verified emptiness of the old spot or a verified carry-gap.
+
 ## [0.4.0] — unreleased
 
 ### Added

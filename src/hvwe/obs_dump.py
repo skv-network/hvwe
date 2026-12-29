@@ -56,6 +56,7 @@ def write_observation_dump(
             pts.append(p)
             lbls.extend(_SURF.get(str(x), 3) for x in names[: len(p)])
     structure = structure or {}
+    extra = _pack_voxel_fields(rows)
     np.savez_compressed(
         path,
         t=np.asarray([r["t"] for r in rows], dtype=np.float64),
@@ -89,7 +90,77 @@ def write_observation_dump(
             "voxel_size_m": structure.get("voxel_size_m", 0.2),
             "floor_y_world": structure.get("floor_y_world"),
         })),
+        **extra,
     )
+
+
+def _pack_voxel_fields(rows: List[Dict[str, Any]]) -> Dict[str, np.ndarray]:
+    """Pack per-object voxels and one depth thumbnail per unique frame."""
+    has_vox = any(r.get("vox_ijk") is not None for r in rows)
+    has_depth = any(r.get("depth_th") is not None for r in rows)
+    if not has_vox and not has_depth:
+        return {}
+    extra: Dict[str, np.ndarray] = {}
+    if has_vox:
+        chunks = []
+        offsets = [0]
+        for r in rows:
+            vox = r.get("vox_ijk")
+            arr = np.zeros((0, 3), dtype=np.int16) if vox is None else np.asarray(vox, dtype=np.int16).reshape(-1, 3)
+            chunks.append(arr)
+            offsets.append(offsets[-1] + int(len(arr)))
+        extra["vox_ijk"] = np.concatenate(chunks, axis=0) if chunks else np.zeros((0, 3), dtype=np.int16)
+        extra["vox_offsets"] = np.asarray(offsets, dtype=np.int32)
+    if has_depth:
+        frame_index: Dict[float, int] = {}
+        depth_list, T_list, K_list, t_list = [], [], [], []
+        row_frame = np.full(len(rows), -1, dtype=np.int32)
+        for i, r in enumerate(rows):
+            if r.get("depth_th") is None:
+                continue
+            key = round(float(r["t"]), 6)
+            if key not in frame_index:
+                frame_index[key] = len(depth_list)
+                depth_list.append(np.asarray(r["depth_th"], dtype=np.float16))
+                T_list.append(np.asarray(r.get("T_cam_w", np.eye(4)), dtype=np.float32).reshape(4, 4))
+                K_list.append(np.asarray(r.get("K_th", np.eye(3)), dtype=np.float32).reshape(3, 3))
+                t_list.append(float(r["t"]))
+            row_frame[i] = int(frame_index[key])
+        extra["depth_th"] = np.stack(depth_list, axis=0) if depth_list else np.zeros((0, 48, 64), dtype=np.float16)
+        extra["T_cam_w"] = np.stack(T_list, axis=0) if T_list else np.zeros((0, 4, 4), dtype=np.float32)
+        extra["K_th"] = np.stack(K_list, axis=0) if K_list else np.zeros((0, 3, 3), dtype=np.float32)
+        extra["frame_t"] = np.asarray(t_list, dtype=np.float64)
+        extra["row_frame"] = row_frame
+    return extra
+
+
+def voxels_for_row(dump: Dict[str, np.ndarray], row: int) -> np.ndarray:
+    if "vox_ijk" not in dump or "vox_offsets" not in dump:
+        return np.zeros((0, 3), dtype=np.int16)
+    offsets = np.asarray(dump["vox_offsets"], dtype=np.int32)
+    if row < 0 or row + 1 >= len(offsets):
+        return np.zeros((0, 3), dtype=np.int16)
+    a, b = int(offsets[row]), int(offsets[row + 1])
+    return np.asarray(dump["vox_ijk"][a:b], dtype=np.int16).reshape(-1, 3)
+
+
+def frames_from_dump(dump: Dict[str, np.ndarray]) -> List[Dict[str, np.ndarray]]:
+    if "depth_th" not in dump or "T_cam_w" not in dump or "K_th" not in dump:
+        return []
+    depth = np.asarray(dump["depth_th"])
+    out = []
+    for i in range(len(depth)):
+        out.append({
+            "t": float(dump["frame_t"][i]) if "frame_t" in dump else float(i),
+            "depth_th": np.asarray(dump["depth_th"][i]),
+            "T_cam_w": np.asarray(dump["T_cam_w"][i], dtype=np.float32),
+            "K_th": np.asarray(dump["K_th"][i], dtype=np.float32),
+        })
+    return out
+
+
+def dump_has_voxels(dump: Dict[str, np.ndarray]) -> bool:
+    return "vox_ijk" in dump and "vox_offsets" in dump and "depth_th" in dump
 
 
 def read_observation_dump(path: str) -> Dict[str, np.ndarray]:
