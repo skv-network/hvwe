@@ -2694,9 +2694,14 @@ class DeepSleepConsolidator:
             else (float(np.mean([o.sigma_m for o in ep.objects])) if ep.objects else 0.0)
         )
 
-        # 1. Same-frame Mahalanobis + AABB IoU matching (skipped when episode frame is unaligned)
-        candidates: List[Tuple[float, int, int]] = []
-        if not is_unaligned:
+        # 1. Hungarian match on class + place + appearance. Identical items match by place.
+        matched_lms: set = set()
+        matched_objs: set = set()
+        merged_count = 0
+        updated_delta: Dict[str, Any] = {}
+        pairs: List[Tuple[int, int]] = []
+        if not is_unaligned and existing and ep.objects:
+            cost = np.full((len(existing), len(ep.objects)), 1e6, dtype=np.float64)
             for li, lm in enumerate(existing):
                 lm_lbl = _norm_label(lm.label)
                 for oi, obj in enumerate(ep.objects):
@@ -2704,25 +2709,19 @@ class DeepSleepConsolidator:
                         continue
                     dist = float(np.linalg.norm(obj.xyz - lm.xyz))
                     comb_sigma = math.sqrt(lm.sigma_m ** 2 + obj.sigma_m ** 2)
-                    d_maha = dist / max(1e-6, comb_sigma)
-                    iou = _aabb_iou_3d(lm.xyz, lm.size, obj.xyz, obj.size)
-                    if (d_maha <= cfg.mahalanobis_thresh and dist <= cfg.max_match_dist_m) or (
-                        iou >= cfg.iou_thresh and dist <= cfg.max_match_dist_m * 1.5
-                    ):
-                        # Small tie-breaker preferring exact label over synonym group match
-                        lbl_pen = 0.0 if _norm_label(obj.label) == lm_lbl else 0.15
-                        score = d_maha - iou + lbl_pen
-                        candidates.append((score, li, oi))
+                    appear = 0.0
+                    if lm.visual_emb is not None and obj.visual_emb is not None:
+                        appear = 1.0 - _cosine_sim(lm.visual_emb, obj.visual_emb)
+                    cost[li, oi] = dist / max(1e-6, comb_sigma) + appear
+            from .world_state import hungarian
+            for li, oi in hungarian(cost):
+                lm = existing[li]
+                obj = ep.objects[oi]
+                dist = float(np.linalg.norm(obj.xyz - lm.xyz))
+                if dist <= cfg.max_match_dist_m:
+                    pairs.append((li, oi))
 
-        candidates.sort(key=lambda x: x[0])
-        matched_lms: set = set()
-        matched_objs: set = set()
-        merged_count = 0
-        updated_delta: Dict[str, Any] = {}
-
-        for _score, li, oi in candidates:
-            if li in matched_lms or oi in matched_objs:
-                continue
+        for li, oi in pairs:
             matched_lms.add(li)
             matched_objs.add(oi)
             lm = existing[li]

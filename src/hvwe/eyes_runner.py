@@ -214,8 +214,12 @@ def depth(rgb, return_focal=False):
 
 import ultralytics
 _tdir = os.path.join(os.path.dirname(ultralytics.__file__), 'cfg', 'trackers')
-TRK = os.path.join(WORK, 'botsort_reid.yaml')
-open(TRK, 'w').write(open(os.path.join(_tdir, 'botsort.yaml')).read().replace('with_reid: False', 'with_reid: True'))
+_botsort = open(os.path.join(_tdir, 'botsort.yaml')).read()
+if 'with_reid:' in _botsort:
+    TRK = os.path.join(WORK, 'botsort_reid.yaml')
+    open(TRK, 'w').write(_botsort.replace('with_reid: False', 'with_reid: True'))
+else:
+    TRK = os.path.join(_tdir, 'bytetrack.yaml')
 pose_net = YOLO(CFG['pose'])
 obj_net = YOLO(CFG['yolo'])
 VOCAB = build_universal_vocab(

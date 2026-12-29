@@ -142,6 +142,80 @@ def stationarity_probability(displacement_m: float, sigma_pose: float, n_obs: in
     return float(np.clip(1.0 - 0.04 * (x ** 2), 0.96, 1.0))
 
 
+def robust_pose(points: Sequence[np.ndarray]) -> Tuple[np.ndarray, float]:
+    """Median position and a robust sigma from the median absolute deviation."""
+    arr = np.asarray(points, dtype=np.float64).reshape(-1, 3)
+    if len(arr) == 0:
+        return np.zeros(3), 0.25
+    med = np.median(arr, axis=0)
+    mad = float(np.median(np.linalg.norm(arr - med[None, :], axis=1)))
+    return med, float(max(0.04, 1.4826 * mad))
+
+
+def robust_extent(extents: Sequence[np.ndarray], percentile: float = 50.0) -> np.ndarray:
+    arr = np.asarray(extents, dtype=np.float64).reshape(-1, 3)
+    if len(arr) == 0:
+        return np.array([0.2, 0.2, 0.2])
+    return np.percentile(arr, float(percentile), axis=0)
+
+
+def hungarian(cost: np.ndarray) -> List[Tuple[int, int]]:
+    """Minimum-cost assignment. Rectangular inputs are allowed."""
+    c = np.asarray(cost, dtype=np.float64)
+    if c.size == 0:
+        return []
+    n, m = c.shape
+    dim = max(n, m)
+    pad = np.full((dim, dim), 1e6, dtype=np.float64)
+    pad[:n, :m] = c
+    u = np.zeros(dim + 1)
+    v = np.zeros(dim + 1)
+    p = np.zeros(dim + 1, dtype=int)
+    way = np.zeros(dim + 1, dtype=int)
+    for i in range(1, dim + 1):
+        p[0] = i
+        j0 = 0
+        minv = np.full(dim + 1, np.inf)
+        used = np.zeros(dim + 1, dtype=bool)
+        while True:
+            used[j0] = True
+            i0 = p[j0]
+            delta = np.inf
+            j1 = 0
+            for j in range(1, dim + 1):
+                if used[j]:
+                    continue
+                cur = pad[i0 - 1, j - 1] - u[i0] - v[j]
+                if cur < minv[j]:
+                    minv[j] = cur
+                    way[j] = j0
+                if minv[j] < delta:
+                    delta = minv[j]
+                    j1 = j
+            for j in range(dim + 1):
+                if used[j]:
+                    u[p[j]] += delta
+                    v[j] -= delta
+                else:
+                    minv[j] -= delta
+            j0 = j1
+            if p[j0] == 0:
+                break
+        while True:
+            j1 = way[j0]
+            p[j0] = p[j1]
+            j0 = j1
+            if j0 == 0:
+                break
+    out = []
+    for j in range(1, dim + 1):
+        i = p[j] - 1
+        jj = j - 1
+        if i < n and jj < m and pad[i, jj] < 1e5:
+            out.append((i, jj))
+    return out
+
+
 def rest_segments(
     samples: Sequence[Tuple[float, np.ndarray]],
     rest_disp_m: float = REST_DISP_M,

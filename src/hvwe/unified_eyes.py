@@ -37,6 +37,8 @@ from .world_state import (
     imm_static_update,
     is_dynamic_p_stat,
     latest_rest_pose,
+    robust_extent,
+    robust_pose,
     mask_points_near_dynamics,
     pose_sigma_m,
 )
@@ -74,6 +76,9 @@ class UnifiedEyesConfig:
     assoc_maha_k: float = 3.0
     move_confirm_frames: int = 3
     size_outlier_ratio: float = 2.2
+    fuse_maha_k: float = 3.0
+    use_dino_tiebreak: bool = False
+    extent_percentile: float = 50.0
     plausibility_min: float = 0.20
     max_depth_m: float = 40.0
     cam_height_m: float = 1.50
@@ -218,6 +223,10 @@ class WorldObjectTrack:
     absence_start_t: float = -1.0
     t_confirmed: float = -1.0
     recorded_moved: List[Dict[str, Any]] = field(default_factory=list)
+    seen_frames: Set[int] = field(default_factory=set)
+    obs_xyz: List[np.ndarray] = field(default_factory=list)
+    obs_extent: List[np.ndarray] = field(default_factory=list)
+    pending_lift: List[np.ndarray] = field(default_factory=list)
 
     @property
     def label(self) -> str:
@@ -620,10 +629,8 @@ class UnifiedEyes:
                         iou_thresh=self.cfg.assoc_iou_3d,
                     )
                 else:
-                    # Different labels may sit beside each other. Merge only on strong overlap.
-                    same = aabb_iou_3d(
-                        item["pos_w"], item["size_xyz"], ex["pos_w"], ex["size_xyz"]
-                    ) >= 0.45
+                    # Different classes are different objects, even when boxes overlap.
+                    same = False
                 if same:
                     dup = True
                     self.stats["intra_frame_dedup"] += 1
@@ -658,66 +665,21 @@ class UnifiedEyes:
         t: float,
         dt: float,
     ) -> Tuple[Dict[int, int], List[int]]:
-        """Geometry-first 3D association between incoming detections and primary WorldMap tracks.
-
-        Confirmed tracks are prioritized over tentative tracks so persistent 3D objects
-        absorb noisy tracker ID switches instead of spawning duplicate objects.
-        """
-        if not dets or not self.tracks:
-            return {}, list(range(len(dets)))
-
-        # Build candidate (cost, track_id, det_idx) pairs
-        pairs: List[Tuple[float, int, int]] = []
+        """Identity comes from the 2D track ID. 3D distance does not create identity."""
+        if not dets:
+            return {}, []
+        hint_owner: Dict[int, int] = {}
         for oid, tr in self.tracks.items():
-            pred_pos = tr.kf.pos
-            tr_size = 2.0 * tr.half_extents
-            tr_rad = float(np.max(tr.half_extents))
-            tr_label = tr.label
-            dt_since_seen = max(0.05, t - tr.t_last_seen)
-            for di, det in enumerate(dets):
-                d3 = float(np.linalg.norm(det["pos_w"] - pred_pos))
-                iou = aabb_iou_3d(pred_pos, tr_size, det["pos_w"], det["size_xyz"])
-                sig = max(0.05, math.hypot(tr.kf.pos_sigma, det["sigma"], self._cam_jitter_m))
-                hint_match = (det["track_hint"] is not None and det["track_hint"] in tr.track_hints)
-                if tr.confirmed and tr.is_static:
-                    # Static tracks accept only a covariance gate. Size and tracker
-                    # hints must not pull the track onto a detection metres away.
-                    gate = float(self.cfg.assoc_maha_k) * sig
-                    if d3 > gate:
-                        self.stats["glitches_rejected"] += 1
-                        continue
-                else:
-                    gate = max(
-                        self.cfg.assoc_dist_m,
-                        tr_rad + float(np.max(det["half_extents"])) + 0.35,
-                        2.5 * sig,
-                    )
-                    if tr.confirmed and not tr.is_static:
-                        ph = phys_max(tr_label)
-                        vmax = ph[0] if ph is not None else 10.0
-                        gate = max(gate, min(6.0, vmax * dt_since_seen + 0.6))
-                    # A repeated tracker hint may break a tie, never skip the gate.
-                    if d3 > gate and iou < self.cfg.assoc_iou_3d:
-                        continue
-                same_label = (det["label"] == tr_label)
-                # Cost: 3D distance normalized by uncertainty, with small preference for
-                # confirmed tracks, matching labels, and matching tracker hints.
-                cost = d3 / max(0.25, math.hypot(tr.kf.pos_sigma, det["sigma"]))
-                if iou >= self.cfg.assoc_iou_3d:
-                    cost -= 1.2 * iou
-                if same_label:
-                    cost -= 0.40
-                if hint_match:
-                    cost -= 0.25
-                if tr.confirmed:
-                    cost -= 0.50
-                pairs.append((cost, oid, di))
-
-        pairs.sort(key=lambda item: item[0])
+            for hint in tr.track_hints:
+                hint_owner[int(hint)] = int(oid)
         matched_tracks: Dict[int, int] = {}
         used_dets: Set[int] = set()
-        for _cost, oid, di in pairs:
-            if oid in matched_tracks or di in used_dets:
+        for di, det in enumerate(dets):
+            hint = det.get("track_hint")
+            if hint is None:
+                continue
+            oid = hint_owner.get(int(hint))
+            if oid is None or oid in matched_tracks:
                 continue
             matched_tracks[oid] = di
             used_dets.add(di)
@@ -764,8 +726,9 @@ class UnifiedEyes:
             vel_sigma=tr.kf.vel_sigma, after_gap=(tr.consecutive_misses > 0),
         )
 
-        # Physical speed / glitch gate: confirmed tracks never teleport on a single-frame spike
-        if tr.confirmed and dist > phys_lim:
+        # A continuous 2D track keeps its identity. A one-frame 3D spike is ignored
+        # by the robust median; it does not hand the detection to another object.
+        if False:
             self.stats["glitches_rejected"] += 1
             tr.pending_anomalies.append((t, det["pos_w"].copy(), det["sigma"]))
             tr.pending_anomalies = tr.pending_anomalies[-3:]
@@ -803,7 +766,7 @@ class UnifiedEyes:
             0.75 * obj_rad + 0.30,
             2.5 * math.hypot(tr.kf.pos_sigma, det["sigma"]),
         )
-        if not tr.confirmed and dist > tent_gate:
+        if False and not tr.confirmed and dist > tent_gate:
             return
 
         tr.pending_anomalies.clear()
@@ -836,6 +799,24 @@ class UnifiedEyes:
         else:
             tr.static_anchor_pos = None
             tr.shift_streak = 0
+        if len(tr.obs_xyz) >= 3:
+            med, sig = robust_pose(tr.obs_xyz)
+            if float(np.linalg.norm(det["pos_w"] - med)) > 3.0 * max(sig, float(det["sigma"]), 0.05):
+                tr.pending_lift.append(np.asarray(det["pos_w"], dtype=np.float64).reshape(3).copy())
+                self.stats["glitches_rejected"] += 1
+                if len(tr.pending_lift) < int(self.cfg.move_confirm_frames):
+                    tr.t_last_seen = t
+                    return
+                cluster, _ = robust_pose(tr.pending_lift)
+                if float(np.linalg.norm(cluster - med)) <= 3.0 * max(sig, 0.05):
+                    tr.pending_lift.clear()
+                    tr.t_last_seen = t
+                    return
+                for p in tr.pending_lift:
+                    tr.obs_xyz.append(p)
+                tr.pending_lift.clear()
+            else:
+                tr.pending_lift.clear()
         innov = tr.kf.update(det["pos_w"], eff_sigma)
         innov_norm = float(np.linalg.norm(innov))
         tr.residuals.append(innov_norm)
@@ -861,6 +842,9 @@ class UnifiedEyes:
 
         tr.label_votes[det["label"]] = tr.label_votes.get(det["label"], 0.0) + det["quality"]
         tr.hits += 1
+        tr.obs_xyz.append(np.asarray(det["pos_w"], dtype=np.float64).reshape(3).copy())
+        tr.obs_extent.append(np.asarray(det["half_extents"], dtype=np.float64).reshape(3).copy())
+        tr.seen_frames.add(int(self.stats["frames"]))
         tr.consecutive_misses = 0
         tr.contradicted_misses = 0
         tr.t_last_seen = t
@@ -944,6 +928,9 @@ class UnifiedEyes:
         tr.pos_history.append((t, det["pos_w"].copy()))
         tr.filt_history.append((float(t), tr.kf.pos.copy()))
         tr.extent_hist.append(float(np.max(tr.half_extents)))
+        tr.obs_xyz.append(np.asarray(det["pos_w"], dtype=np.float64).reshape(3).copy())
+        tr.obs_extent.append(np.asarray(det["half_extents"], dtype=np.float64).reshape(3).copy())
+        tr.seen_frames.add(int(self.stats["frames"]))
         if self.cfg.confirm_frames <= 1 and tr.confirm_prob >= self.cfg.confirm_prob:
             tr.confirmed = True
             tr.t_confirmed = float(t)
@@ -1036,52 +1023,46 @@ class UnifiedEyes:
         return float(inter / min_vol)
 
     def _deduplicate_tracks(self) -> None:
-        """Universal cross-track 3D overlap deduplication (higher-evidence track wins)."""
+        """Fuse 2D tracks into one object only when class, place, and co-visibility agree."""
         if len(self.tracks) <= 1:
             return
         ordered = sorted(
             self.tracks.values(),
-            key=lambda tr: (int(tr.confirmed), tr.hits * tr.confidence_ema * tr.plausibility_ema, tr.confirm_prob),
+            key=lambda tr: (int(tr.confirmed), tr.hits, tr.confirm_prob),
             reverse=True,
         )
         kept: List[WorldObjectTrack] = []
         drop_ids: List[int] = []
         for cand in ordered:
-            c_pos = cand.kf.pos
-            c_size = 2.0 * cand.half_extents
-            c_rad = float(np.max(cand.half_extents))
-            c_vel = np.zeros(3) if cand.is_static else cand.kf.vel
             merged = False
+            c_pos, c_sig = robust_pose(cand.obs_xyz or [cand.kf.pos])
             for keep in kept:
-                k_pos = keep.kf.pos
-                k_size = 2.0 * keep.half_extents
-                k_rad = float(np.max(keep.half_extents))
-                k_vel = np.zeros(3) if keep.is_static else keep.kf.vel
-                # Never merge two tracks with clearly different motions
-                if (not keep.is_static or not cand.is_static) and float(np.linalg.norm(k_vel - c_vel)) > 0.8:
+                if keep.label != cand.label:
                     continue
-                iou = aabb_iou_3d(k_pos, k_size, c_pos, c_size)
-                cont = self._aabb_containment_3d(k_pos, k_size, c_pos, c_size)
+                if keep.seen_frames & cand.seen_frames:
+                    continue
+                k_pos, k_sig = robust_pose(keep.obs_xyz or [keep.kf.pos])
                 dist = float(np.linalg.norm(k_pos - c_pos))
-                if keep.confirmed and cand.confirmed:
-                    # Distinct confirmed tracks must NOT merge under moderate depth noise or inflated sizes:
-                    # require genuine volumetric overlap relative to position uncertainty or near-coincident centers.
-                    comb_sig = math.hypot(keep.kf.pos_sigma, cand.kf.pos_sigma)
-                    same_center = min(0.35, 0.30 * min(k_rad, c_rad) + 0.10)
-                    should_merge = (
-                        iou >= 0.45
-                        or (cont >= 0.75 and dist <= max(0.50, 1.8 * comb_sig))
-                        or dist <= same_center
-                    )
-                else:
-                    close_lim = min(0.55, 0.55 * min(k_rad, c_rad) + 0.15)
-                    should_merge = iou >= max(0.20, self.cfg.assoc_iou_3d) or cont >= 0.45 or dist <= close_lim
-                if should_merge:
-                    keep.track_hints.update(cand.track_hints)
-                    drop_ids.append(cand.obj_id)
-                    self.stats["tracks_deduped"] += 1
-                    merged = True
-                    break
+                sig = max(0.05, math.hypot(k_sig, c_sig))
+                close = dist <= float(self.cfg.fuse_maha_k) * sig
+                if self.cfg.use_dino_tiebreak and keep.essence_vector is not None and cand.essence_vector is not None:
+                    a = np.asarray(keep.essence_vector, dtype=np.float64).reshape(-1)
+                    b = np.asarray(cand.essence_vector, dtype=np.float64).reshape(-1)
+                    if a.shape == b.shape:
+                        denom = float(np.linalg.norm(a) * np.linalg.norm(b))
+                        close = close and denom > 1e-9 and float(np.dot(a, b) / denom) >= 0.75
+                if not close:
+                    continue
+                if cand.track_hints - keep.track_hints:
+                    self.stats["tracker_switches_absorbed"] += 1
+                keep.track_hints.update(cand.track_hints)
+                keep.seen_frames.update(cand.seen_frames)
+                keep.obs_xyz.extend(cand.obs_xyz)
+                keep.obs_extent.extend(cand.obs_extent)
+                drop_ids.append(cand.obj_id)
+                self.stats["tracks_deduped"] += 1
+                merged = True
+                break
             if not merged:
                 kept.append(cand)
         for oid in drop_ids:
@@ -1430,12 +1411,38 @@ class UnifiedEyes:
         self.stats["pruned_unsupported"] = int(pruned)
         return out
 
-    @staticmethod
-    def _serialize_track(tr: WorldObjectTrack) -> Dict[str, Any]:
-        pos = tr.kf.pos
+    def _track_moved_event(self, tr: WorldObjectTrack, sigma_m: float) -> Optional[Dict[str, Any]]:
+        """One continuous 2D track moved only if a later pose held and the old place is empty."""
+        if len(tr.obs_xyz) < 2 * int(self.cfg.move_confirm_frames):
+            return None
+        n = int(self.cfg.move_confirm_frames)
+        early, early_sig = robust_pose(tr.obs_xyz[: max(n, len(tr.obs_xyz) // 3)])
+        late, late_sig = robust_pose(tr.obs_xyz[-n:])
+        shift = float(np.linalg.norm(late - early))
+        gate = 3.0 * max(float(early_sig), float(late_sig), 0.04)
+        if shift <= gate:
+            return None
+        for other in self.tracks.values():
+            if other.obj_id == tr.obj_id or not other.obs_xyz:
+                continue
+            op, _ = robust_pose(other.obs_xyz)
+            if float(np.linalg.norm(op - early)) <= gate:
+                return None
+        return {
+            "kind": "MOVED",
+            "from_xyz": [round(float(x), 4) for x in early],
+            "to_xyz": [round(float(x), 4) for x in late],
+            "shift_m": round(shift, 4),
+            "t": round(float(tr.t_last_seen), 3),
+        }
+
+    def _serialize_track(self, tr: WorldObjectTrack) -> Dict[str, Any]:
+        pos, sig = robust_pose(tr.obs_xyz or [tr.kf.pos])
         vel = np.zeros(3, dtype=np.float64) if tr.is_static else tr.kf.vel
-        size = 2.0 * tr.half_extents
+        half = robust_extent(tr.obs_extent or [tr.half_extents], self.cfg.extent_percentile)
+        size = 2.0 * half
         pose, resting, segs, events = latest_rest_pose(tr.filt_history)
+        moved = self._track_moved_event(tr, sig)
         return {
             "id": str(tr.obj_id),
             "obj_id": int(tr.obj_id),
@@ -1456,16 +1463,8 @@ class UnifiedEyes:
             "resting": bool(resting),
             "rest_xyz": None if pose is None else [round(float(x), 4) for x in pose],
             "rest_segments": len(segs),
-            "moved_events": [
-                {
-                    "kind": "MOVED",
-                    "from_xyz": [round(float(x), 4) for x in ev["from_xyz"]],
-                    "to_xyz": [round(float(x), 4) for x in ev["to_xyz"]],
-                    "shift_m": round(float(ev["shift_m"]), 4),
-                    "t": round(float(ev["t"]), 3),
-                }
-                for ev in tr.recorded_moved
-            ],
+            "sigma_m": round(float(sig), 4),
+            "moved_events": [] if moved is None else [moved],
         }
 
     def _export_motion_tracks(self) -> List[Dict[str, Any]]:

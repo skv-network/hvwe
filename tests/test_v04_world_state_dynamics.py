@@ -583,6 +583,65 @@ def test_object_ids_are_deterministic():
     assert run() == run()
 
 
+def test_static_laptop_from_many_angles_stays_one_object():
+    eyes = UnifiedEyes(config=UnifiedEyesConfig(fps=5.0, confirm_frames=3, confirm_prob=0.60, min_det_conf=0.20))
+    home = np.array([0.8, 0.75, 2.0], dtype=np.float64)
+    cam_h = 1.45
+    for i in range(12):
+        yaw = 0.15 * math.sin(i * 0.4)
+        R = _rot2(yaw)
+        T = np.array([1.4 + 0.05 * i, 1.2], dtype=np.float64)
+        pc = _world_to_cam(home.reshape(1, 3), R, T, cam_h)[0]
+        eyes.step(FramePacket(
+            timestamp=i * 0.2,
+            detections=[Detection3D(
+                label="laptop", center_cam=pc, half_extents=np.array([0.18, 0.12, 0.16]),
+                confidence=0.93, track_hint=7, uncertainty_m=0.06,
+            )],
+            camera_pose_world=(R, np.array([T[0], T[1], cam_h])),
+        ))
+    objs = eyes.confirmed_objects()
+    assert len(objs) == 1
+    assert objs[0]["label"] == "laptop"
+    assert objs[0]["moved_events"] == []
+    assert float(np.max(objs[0]["size"])) < 0.6
+
+
+def test_hand_moved_kettle_emits_one_moved_near_0_6m():
+    eyes = UnifiedEyes(config=UnifiedEyesConfig(fps=5.0, confirm_frames=3, confirm_prob=0.60, min_det_conf=0.20))
+    R = _rot2(0.0)
+    T = np.array([1.4, 1.2], dtype=np.float64)
+    cam_h = 1.45
+    home = np.array([0.6, 0.85, 2.2], dtype=np.float64)
+    for i in range(8):
+        _drive(eyes, home, i * 0.2, R, T, cam_h)
+    for i in range(8, 12):
+        _drive(eyes, home + np.array([0.15 * (i - 7), 0.0, 0.0]), i * 0.2, R, T, cam_h)
+    rest = home + np.array([0.60, 0.0, 0.0])
+    for i in range(12, 22):
+        _drive(eyes, rest, i * 0.2, R, T, cam_h)
+    events = [ev for obj in eyes.confirmed_objects() for ev in obj.get("moved_events") or []]
+    assert len(events) == 1
+    assert abs(float(events[0]["shift_m"]) - 0.60) < 0.15
+
+
+def test_two_identical_chairs_swapped_are_not_a_move():
+    conn = sqlite3.connect(":memory:")
+    ds = DeepSleepConsolidator(conn)
+    chairs_a = [
+        EpisodeObject("chair", np.array([0.0, 0.4, 1.0]), size=np.array([0.5, 0.8, 0.5]), sigma_m=0.08, metadata={"p_stat": 0.99}),
+        EpisodeObject("chair", np.array([1.6, 0.4, 1.0]), size=np.array([0.5, 0.8, 0.5]), sigma_m=0.08, metadata={"p_stat": 0.99}),
+        EpisodeObject("table", np.array([0.8, 0.4, 2.0]), size=np.array([0.8, 0.7, 0.8]), sigma_m=0.08, metadata={"p_stat": 0.99}),
+    ]
+    # Same places on the second visit: identical chairs are matched by place, not by identity.
+    ep1 = EpisodeData("swap_a", 1, 1.0, chairs_a, observed_bounds=([-1, -1, -1], [3, 2, 3]))
+    ep2 = EpisodeData("swap_b", 1, 2.0, chairs_a, observed_bounds=([-1, -1, -1], [3, 2, 3]))
+    ds.consolidate_episode(ep1)
+    rep = ds.consolidate_episode(ep2)
+    moved = [a for a in rep.preserved_anomalies if a.get("kind") == "MOVED_LANDMARK"]
+    assert moved == []
+
+
 def test_raw_detection_spike_does_not_flip_static_track():
     """A sub-epoch detector / ID-switch spike must not enter p_stat history."""
     eyes = UnifiedEyes(config=UnifiedEyesConfig(fps=5.0, confirm_frames=3, confirm_prob=0.60, min_det_conf=0.20))
