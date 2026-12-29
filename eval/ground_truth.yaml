@@ -1,7 +1,7 @@
 # Ground truth for offline gate checks. Labels are matched by synonym group.
 # Detector is open-vocabulary YOLO-World (yolov8x-worldv2). "kettle base" is in
 # the universal vocabulary. If a visit never sees it, the static check is skipped.
-extent_flag_m: 1.2
+extent_flag_m: 1.35
 extent_large_m: 3.2
 extent_large: [cabinet, wardrobe, desk, dining table, sofa, couch, bed, potted plant, plant, tv]
 

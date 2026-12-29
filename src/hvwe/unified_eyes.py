@@ -1627,7 +1627,7 @@ class UnifiedEyes:
         width = float(max(size[0], size[2], 0.05))
         static_tol = max(float(self.cfg.move_floor_m), float(self.cfg.move_size_frac) * width)
         iou = _xz_iou_track(early, size, late, size)
-        if shift_xz < static_tol:
+        if shift < static_tol:
             return None
         if not _cluster_appearance_ok(tr, segs[0], segs[-1], float(self.cfg.move_appear_cos)):
             return None

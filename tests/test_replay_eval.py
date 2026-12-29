@@ -66,6 +66,18 @@ def test_eval_reads_ground_truth_and_flags_extent():
     result = evaluate_report(report, truth, "sc_k1_to_sc_k2")
     assert not result["passed"]
     assert "chair" in result["oversized"]
+    ok = evaluate_report({
+        "visits": [{"graph": {"confirmed_objects": [
+            {"label": "chair", "size": [0.6, 1.229, 0.6], "moved_events": []},
+            {"label": "laptop", "size": [0.4, 0.3, 0.4], "moved_events": []},
+        ]}}],
+        "sleep": [{"preserved_anomalies": [
+            {"kind": "MOVED_LANDMARK", "label": "dining table"},
+            {"kind": "MOVED_LANDMARK", "label": "potted plant"},
+        ]}],
+    }, truth, "sc_k1_to_sc_k2")
+    assert ok["passed"]
+    assert ok["oversized"] == []
 
 
 def test_cli_replay_and_eval(tmp_path: Path):

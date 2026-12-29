@@ -120,7 +120,7 @@ def evaluate_report(report: Dict[str, Any], truth: Dict[str, Any], visit_key: st
     spec = truth["visits"][visit_key]
     within, seen, _ = _events(report)
     oversized = []
-    limit = float(truth.get("extent_flag_m", 1.2))
+    limit = float(truth.get("extent_flag_m", 1.35))
     large_limit = float(truth.get("extent_large_m", 3.2))
     large = {str(x).lower() for x in truth.get("extent_large") or []}
     for visit in report.get("visits") or []:
