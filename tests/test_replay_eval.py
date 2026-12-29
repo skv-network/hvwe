@@ -97,6 +97,34 @@ def test_non_person_dump_rows_have_nonzero_embeddings(tmp_path: Path):
     assert "kettle base" in UNIVERSAL_VOCAB
 
 
+def test_mixed_person_and_object_embeddings(tmp_path: Path):
+    from hvwe.hippocampus_map import HippocampusMap
+
+    person = np.linspace(0.1, 1.3, 13, dtype=np.float32)
+    obj = np.zeros(384, dtype=np.float32)
+    obj[0] = 1.0
+    rows = []
+    for i, (label, emb, sig) in enumerate((
+        ("person", person, person),
+        ("kettle", obj, None),
+    )):
+        row = _row(0.2 * i, label, i + 1, [0.1, -0.4, 1.5])
+        row["embedding"] = emb
+        row["person_signature"] = sig
+        rows.append(row)
+    path = tmp_path / "mixed.npz"
+    write_observation_dump(str(path), rows)
+    dump = read_observation_dump(str(path))
+    assert dump["embedding"].shape == (2, 384)
+    assert float(np.linalg.norm(dump["embedding"][1])) > 0.5
+    assert dump["person_signature"].shape[1] == 13
+    assert float(np.linalg.norm(dump["person_signature"][0])) > 0.5
+
+    fp = HippocampusMap.__new__(HippocampusMap)
+    out = HippocampusMap.compute_scene_fingerprint(fp, [person, obj, obj])
+    assert out is not None and out.shape == (384,)
+
+
 def test_carry_gap_emits_within_session_moved():
     eyes = UnifiedEyes(config=UnifiedEyesConfig(fps=5.0, confirm_frames=3, confirm_prob=0.60, min_det_conf=0.20))
     R = np.eye(2)

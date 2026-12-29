@@ -17,16 +17,27 @@ def write_observation_dump(
 ) -> None:
     n = len(rows)
     labels = np.asarray([r["label"] for r in rows], dtype=object)
-    emb_dim = 0
-    for r in rows:
-        if r.get("embedding") is not None:
-            emb_dim = int(np.asarray(r["embedding"]).size)
-            break
+    # Appearance stays one width. A shorter person signature is stored beside it.
+    lengths = [int(np.asarray(r["embedding"]).size) for r in rows if r.get("embedding") is not None]
+    emb_dim = max(lengths) if lengths else 0
     embeddings = np.zeros((n, emb_dim), dtype=np.float32)
-    if emb_dim:
-        for i, r in enumerate(rows):
-            if r.get("embedding") is not None:
-                embeddings[i] = np.asarray(r["embedding"], dtype=np.float32).reshape(-1)[:emb_dim]
+    sig_dim = 0
+    for r in rows:
+        sig = r.get("person_signature")
+        if sig is None and r.get("embedding") is not None and int(np.asarray(r["embedding"]).size) != emb_dim:
+            sig = r.get("embedding")
+        if sig is not None:
+            sig_dim = max(sig_dim, int(np.asarray(sig).size))
+    signatures = np.zeros((n, sig_dim), dtype=np.float32)
+    for i, r in enumerate(rows):
+        emb = None if r.get("embedding") is None else np.asarray(r["embedding"], dtype=np.float32).reshape(-1)
+        sig = None if r.get("person_signature") is None else np.asarray(r["person_signature"], dtype=np.float32).reshape(-1)
+        if emb is not None and emb.size == emb_dim:
+            embeddings[i] = emb
+        elif emb is not None and sig is None:
+            sig = emb
+        if sig is not None and sig_dim:
+            signatures[i, : sig.size] = sig[:sig_dim]
 
     def _pose3(key: str, width: int) -> np.ndarray:
         out = np.zeros((n, width), dtype=np.float64)
@@ -63,6 +74,7 @@ def write_observation_dump(
         extent=np.asarray([r["extent"] for r in rows], dtype=np.float32) if n else np.zeros((0, 3), dtype=np.float32),
         sigma=np.asarray([r["sigma"] for r in rows], dtype=np.float32),
         embedding=embeddings,
+        person_signature=signatures,
         surf_t=np.asarray(surf_t, dtype=np.float64),
         surf_count=np.asarray(surf_count, dtype=np.int32),
         surf_xyz=np.concatenate(pts, axis=0) if pts else np.zeros((0, 3), dtype=np.float32),

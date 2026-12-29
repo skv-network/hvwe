@@ -986,7 +986,10 @@ try:
                                              'sigma': 0.0, 'embedding': None})
                         for _det in dets_3d:
                             _xyz = unified.cam_to_world(np.asarray(_det.center_cam, dtype=np.float64).reshape(1, 3))[0]
-                            _emb = None if _det.essence_vector is None else np.asarray(_det.essence_vector, dtype=np.float32).reshape(-1)
+                            _sig = None if _det.essence_vector is None else np.asarray(_det.essence_vector, dtype=np.float32).reshape(-1)
+                            _emb = _sig
+                            if str(_det.label) == 'person' and _det.bbox_2d is not None:
+                                _emb = embed_crop(frame, _det.bbox_2d)
                             OBS_DUMP.append({
                                 **_pose_row,
                                 'label': str(_det.label),
@@ -998,6 +1001,7 @@ try:
                                 'extent': (2.0 * np.asarray(_det.half_extents, dtype=np.float32).reshape(3)),
                                 'sigma': float(_det.uncertainty_m),
                                 'embedding': _emb,
+                                'person_signature': _sig if str(_det.label) == 'person' else None,
                             })
                     outp = _u_step['confirmed_pulses']
                 if not CFG['eyes_only']:

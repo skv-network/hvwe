@@ -456,7 +456,20 @@ class TopologicalHippocampus:
     def compute_scene_fingerprint(self, essences: List[np.ndarray]) -> Optional[np.ndarray]:
         if not essences:
             return None
-        mat = np.stack([e / (float(np.linalg.norm(e)) + 1e-6) for e in essences], axis=0)
+        vecs = []
+        for e in essences:
+            v = np.asarray(e, dtype=np.float32).reshape(-1)
+            if v.size == 0 or not np.all(np.isfinite(v)):
+                continue
+            vecs.append(v)
+        if not vecs:
+            return None
+        counts: Dict[int, int] = {}
+        for v in vecs:
+            counts[int(v.size)] = counts.get(int(v.size), 0) + 1
+        dim = max(counts, key=lambda d: (counts[d], d))
+        kept = [v for v in vecs if int(v.size) == dim]
+        mat = np.stack([e / (float(np.linalg.norm(e)) + 1e-6) for e in kept], axis=0)
         mean_v = mat.mean(axis=0).astype(np.float32)
         n = float(np.linalg.norm(mean_v))
         return (mean_v / n) if n > 1e-6 else None
