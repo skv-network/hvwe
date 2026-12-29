@@ -831,7 +831,7 @@ def test_deep_sleep_three_visit_replay_and_sqlite_persistence(tmp_path: Path):
             EpisodeObject("shelf", noisy("shelf", 0.15), sigma_m=0.25),
             EpisodeObject("compressor", noisy("compressor", 0.15), sigma_m=0.25),
             EpisodeObject("toolbox", toolbox_new, sigma_m=0.20),
-            EpisodeObject("bicycle", noisy("bicycle", 0.15), sigma_m=0.25),
+            EpisodeObject("bicycle", noisy("bicycle", 0.15), size=np.array([1.75, 1.0, 0.6]), sigma_m=0.25),
         ],
     )
     rep2 = brain.sleep_consolidate(episodes=ep2)["deep_sleep"]
@@ -863,7 +863,7 @@ def test_deep_sleep_three_visit_replay_and_sqlite_persistence(tmp_path: Path):
             EpisodeObject("workbench", noisy("workbench", 0.15), sigma_m=0.25),
             EpisodeObject("shelf", noisy("shelf", 0.15), sigma_m=0.25),
             EpisodeObject("toolbox", toolbox_new + rng.normal(0.0, 0.10, size=3), sigma_m=0.20),
-            EpisodeObject("bicycle", noisy("bicycle", 0.15), sigma_m=0.25),
+            EpisodeObject("bicycle", noisy("bicycle", 0.15), size=np.array([1.75, 1.0, 0.6]), sigma_m=0.25),
         ],
     )
     rep3 = brain.sleep_consolidate(episodes=ep3)["deep_sleep"]

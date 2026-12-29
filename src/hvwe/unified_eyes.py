@@ -31,6 +31,110 @@ from .contracts import PolarUncertainty, SensoryPulse
 from .ego_motion import SceneStabilizer
 from .staticness import SPRT_UP, StaticnessModel, phys_max, speed_llr
 from .world_map import StructuralMap
+from .world_state import (
+    rest_segments,
+    DEFAULT_SIGMA_V,
+    DynamicTrack,
+    imm_static_update,
+    is_dynamic_p_stat,
+    latest_rest_pose,
+    robust_extent,
+    robust_pose,
+    mask_points_near_dynamics,
+    pose_sigma_m,
+)
+
+
+_FURNITURE_GROUPS = (
+    {"table", "desk", "coffee table", "dining table", "side table"},
+    {"plant", "potted plant", "houseplant"},
+    {"sofa", "couch"},
+    {"cup", "mug"},
+)
+
+
+def _xz_footprint_gap(pos_a: np.ndarray, size_a: np.ndarray, pos_b: np.ndarray, size_b: np.ndarray) -> float:
+    a = np.asarray(pos_a, dtype=np.float64).reshape(3)
+    b = np.asarray(pos_b, dtype=np.float64).reshape(3)
+    sa = np.asarray(size_a, dtype=np.float64).reshape(3)
+    sb = np.asarray(size_b, dtype=np.float64).reshape(3)
+    gap = np.maximum(0.0, np.abs(a[[0, 2]] - b[[0, 2]]) - 0.5 * (sa[[0, 2]] + sb[[0, 2]]))
+    return float(np.linalg.norm(gap))
+
+
+def _xz_iou_track(pos_a: np.ndarray, size_a: np.ndarray, pos_b: np.ndarray, size_b: np.ndarray) -> float:
+    gap_free = _xz_footprint_gap(pos_a, size_a, pos_b, size_b)
+    if gap_free > 0.0:
+        return 0.0
+    a = np.asarray(pos_a, dtype=np.float64).reshape(3)
+    b = np.asarray(pos_b, dtype=np.float64).reshape(3)
+    sa = np.asarray(size_a, dtype=np.float64).reshape(3)
+    sb = np.asarray(size_b, dtype=np.float64).reshape(3)
+    lo = np.maximum(a[[0, 2]] - 0.5 * sa[[0, 2]], b[[0, 2]] - 0.5 * sb[[0, 2]])
+    hi = np.minimum(a[[0, 2]] + 0.5 * sa[[0, 2]], b[[0, 2]] + 0.5 * sb[[0, 2]])
+    inter = float(np.prod(np.maximum(0.0, hi - lo)))
+    area = float(sa[0] * sa[2] + sb[0] * sb[2] - inter)
+    return 0.0 if area <= 1e-9 else inter / area
+
+
+def _gap_had_motion(samples: Sequence[Tuple[float, np.ndarray]], early: Dict[str, Any], late: Dict[str, Any], tol: float) -> bool:
+    mid = [np.asarray(p, dtype=np.float64).reshape(3) for t, p in samples if float(early["t1"]) < float(t) < float(late["t0"])]
+    if len(mid) < 1:
+        return False
+    origin = np.asarray(early["xyz"], dtype=np.float64).reshape(3)
+    return any(float(np.linalg.norm((p - origin)[[0, 2]])) >= 0.5 * float(tol) for p in mid)
+
+
+def _cluster_appearance_ok(tr: WorldObjectTrack, early: Dict[str, Any], late: Dict[str, Any], thresh: float) -> bool:
+    def _mean(seg: Dict[str, Any]) -> Optional[np.ndarray]:
+        vecs = [
+            np.asarray(v, dtype=np.float64).reshape(-1)
+            for t, v in tr.obs_emb
+            if float(seg["t0"]) - 1e-6 <= float(t) <= float(seg["t1"]) + 1e-6
+        ]
+        if not vecs:
+            return None
+        m = np.mean(np.stack(vecs, axis=0), axis=0)
+        n = float(np.linalg.norm(m))
+        return None if n < 1e-9 else m / n
+
+    a, b = _mean(early), _mean(late)
+    if a is None or b is None or a.shape != b.shape:
+        return True
+    return float(np.dot(a, b)) >= float(thresh)
+
+
+def _trim_extent_outliers(extents: Sequence[np.ndarray], ratio: float) -> List[np.ndarray]:
+    arr = [np.asarray(e, dtype=np.float64).reshape(3) for e in extents]
+    if len(arr) < 3:
+        return arr
+    longest = np.asarray([float(np.max(e)) for e in arr], dtype=np.float64)
+    med = float(np.median(longest))
+    kept = [e for e, L in zip(arr, longest) if L <= float(ratio) * max(med, 1e-3)]
+    return kept or arr
+
+
+def _same_carry_class(a: Any, b: Any) -> bool:
+    na, nb = normalize_class_label(str(a or "")), normalize_class_label(str(b or ""))
+    return bool(na) and na == nb
+
+
+def _appearance_ok(a: Any, b: Any, thresh: float) -> bool:
+    if a is None or b is None:
+        return True
+    va = np.asarray(a, dtype=np.float64).reshape(-1)
+    vb = np.asarray(b, dtype=np.float64).reshape(-1)
+    if va.size == 0 or vb.size == 0 or va.shape != vb.shape:
+        return True
+    denom = float(np.linalg.norm(va) * np.linalg.norm(vb))
+    if denom < 1e-9:
+        return True
+    return float(np.dot(va, vb) / denom) >= float(thresh)
+
+
+def _same_furniture_group(a: str, b: str) -> bool:
+    na, nb = normalize_class_label(a), normalize_class_label(b)
+    return any(na in g and nb in g for g in _FURNITURE_GROUPS)
 
 
 def _sigmoid(x: float) -> float:
@@ -62,6 +166,29 @@ class UnifiedEyesConfig:
     ghost_sigma_max: float = 3.0
     assoc_dist_m: float = 1.20
     assoc_iou_3d: float = 0.15
+    assoc_maha_k: float = 3.0
+    move_confirm_frames: int = 3
+    size_outlier_ratio: float = 2.2
+    fuse_maha_k: float = 3.0
+    use_dino_tiebreak: bool = False
+    extent_percentile: float = 50.0
+    fuse_iou: float = 0.15
+    fuse_max_m: float = 1.2
+    fuse_gap_m: float = 0.45
+    fuse_appear_cos: float = 0.55
+    move_min_m: float = 0.32
+    move_floor_m: float = 0.32
+    move_size_frac: float = 0.55
+    move_iou_static: float = 0.25
+    move_p_stat_max: float = 0.85
+    move_rest_min_s: float = 1.0
+    move_rest_min_frames: int = 3
+    move_appear_cos: float = 0.65
+    move_static_p: float = 0.90
+    carry_gap_s: float = 8.0
+    carry_min_m: float = 0.30
+    carry_max_m: float = 3.5
+    carry_appear_cos: float = 0.55
     plausibility_min: float = 0.20
     max_depth_m: float = 40.0
     cam_height_m: float = 1.50
@@ -195,6 +322,24 @@ class WorldObjectTrack:
     shift_streak: int = 0
     displaced_count: int = 0
     static_anchor_pos: Optional[np.ndarray] = None
+    p_stat: float = 0.72
+    imm_prev_pos: Optional[np.ndarray] = None
+    imm_vel: Optional[np.ndarray] = None
+    filt_history: List[Tuple[float, np.ndarray]] = field(default_factory=list)
+    obs_emb: List[Tuple[float, np.ndarray]] = field(default_factory=list)
+    old_empty_hits: int = 0
+    watched_rest: Optional[np.ndarray] = None
+    extent_hist: Deque[float] = field(default_factory=lambda: deque(maxlen=15))
+    absence_hits: int = 0
+    pending_move_from: Optional[np.ndarray] = None
+    pending_move_t: float = -1.0
+    absence_start_t: float = -1.0
+    t_confirmed: float = -1.0
+    recorded_moved: List[Dict[str, Any]] = field(default_factory=list)
+    seen_frames: Set[int] = field(default_factory=set)
+    obs_xyz: List[np.ndarray] = field(default_factory=list)
+    obs_extent: List[np.ndarray] = field(default_factory=list)
+    pending_lift: List[np.ndarray] = field(default_factory=list)
 
     @property
     def label(self) -> str:
@@ -282,8 +427,10 @@ class UnifiedEyes:
         self.fov_half_tan: float = fov_half_tan
 
         self.tracks: Dict[int, WorldObjectTrack] = {}
+        self.dynamic_tracks: Dict[int, DynamicTrack] = {}
         self.retired_objects: List[Dict[str, Any]] = []
         self.camera_trajectory: List[Tuple[float, float, float, float, float]] = []
+        self._pose_history: List[Tuple[float, np.ndarray, np.ndarray, float]] = []
         self._next_obj_id: int = 1
         self._t_prev: Optional[float] = None
         self._last_pose_jump_rejected: bool = False
@@ -514,6 +661,14 @@ class UnifiedEyes:
             return False
         return abs(float(c[0])) / z < self.fov_half_tan * 0.95
 
+    def _old_spot_in_view(self, pos_world: np.ndarray) -> bool:
+        """True if the current camera still sees the old rest pose."""
+        c = self.world_to_cam(pos_world)
+        z = float(c[2])
+        if z <= 0.35 or z >= self.cfg.max_depth_m * 0.95:
+            return False
+        return abs(float(c[0])) / z < self.fov_half_tan * 1.25
+
     def _in_reliable_frustum(self, pos_world: np.ndarray) -> bool:
         """Stricter frustum check (horizontal, vertical, and reliable depth range) for active free-space checks."""
         c = self.world_to_cam(pos_world)
@@ -587,12 +742,18 @@ class UnifiedEyes:
             dup = False
             for ex in kept:
                 rad = max(float(np.max(item["half_extents"])), float(np.max(ex["half_extents"])), 0.35)
-                if is_same_3d_object(
-                    item["pos_w"], item["size_xyz"],
-                    ex["pos_w"], ex["size_xyz"],
-                    dist_thresh=min(self.cfg.assoc_dist_m, 0.85 * rad + 0.20),
-                    iou_thresh=self.cfg.assoc_iou_3d,
-                ):
+                same_label = item["label"] == ex["label"]
+                if same_label:
+                    same = is_same_3d_object(
+                        item["pos_w"], item["size_xyz"],
+                        ex["pos_w"], ex["size_xyz"],
+                        dist_thresh=min(self.cfg.assoc_dist_m, 0.85 * rad + 0.20),
+                        iou_thresh=self.cfg.assoc_iou_3d,
+                    )
+                else:
+                    # Different classes are different objects, even when boxes overlap.
+                    same = False
+                if same:
                     dup = True
                     self.stats["intra_frame_dedup"] += 1
                     break
@@ -626,58 +787,21 @@ class UnifiedEyes:
         t: float,
         dt: float,
     ) -> Tuple[Dict[int, int], List[int]]:
-        """Geometry-first 3D association between incoming detections and primary WorldMap tracks.
-
-        Confirmed tracks are prioritized over tentative tracks so persistent 3D objects
-        absorb noisy tracker ID switches instead of spawning duplicate objects.
-        """
-        if not dets or not self.tracks:
-            return {}, list(range(len(dets)))
-
-        # Build candidate (cost, track_id, det_idx) pairs
-        pairs: List[Tuple[float, int, int]] = []
+        """Identity comes from the 2D track ID. 3D distance does not create identity."""
+        if not dets:
+            return {}, []
+        hint_owner: Dict[int, int] = {}
         for oid, tr in self.tracks.items():
-            pred_pos = tr.kf.pos
-            tr_size = 2.0 * tr.half_extents
-            tr_rad = float(np.max(tr.half_extents))
-            tr_label = tr.label
-            dt_since_seen = max(0.05, t - tr.t_last_seen)
-            for di, det in enumerate(dets):
-                d3 = float(np.linalg.norm(det["pos_w"] - pred_pos))
-                iou = aabb_iou_3d(pred_pos, tr_size, det["pos_w"], det["size_xyz"])
-                gate = max(
-                    self.cfg.assoc_dist_m,
-                    tr_rad + float(np.max(det["half_extents"])) + 0.35,
-                    2.5 * math.hypot(tr.kf.pos_sigma, det["sigma"]),
-                )
-                # For moving confirmed objects, allow association up to their physical motion envelope
-                if tr.confirmed and not tr.is_static:
-                    ph = phys_max(tr_label)
-                    vmax = ph[0] if ph is not None else 10.0
-                    gate = max(gate, min(6.0, vmax * dt_since_seen + 0.6))
-                # Also allow matching by track_hint for glitch inspection on confirmed tracks
-                hint_match = (det["track_hint"] is not None and det["track_hint"] in tr.track_hints)
-                if d3 > gate and iou < self.cfg.assoc_iou_3d and not (tr.confirmed and hint_match):
-                    continue
-                same_label = (det["label"] == tr_label)
-                # Cost: 3D distance normalized by uncertainty, with small preference for
-                # confirmed tracks, matching labels, and matching tracker hints.
-                cost = d3 / max(0.25, math.hypot(tr.kf.pos_sigma, det["sigma"]))
-                if iou >= self.cfg.assoc_iou_3d:
-                    cost -= 1.2 * iou
-                if same_label:
-                    cost -= 0.40
-                if hint_match:
-                    cost -= 0.25
-                if tr.confirmed:
-                    cost -= 0.50
-                pairs.append((cost, oid, di))
-
-        pairs.sort(key=lambda item: item[0])
+            for hint in tr.track_hints:
+                hint_owner[int(hint)] = int(oid)
         matched_tracks: Dict[int, int] = {}
         used_dets: Set[int] = set()
-        for _cost, oid, di in pairs:
-            if oid in matched_tracks or di in used_dets:
+        for di, det in enumerate(dets):
+            hint = det.get("track_hint")
+            if hint is None:
+                continue
+            oid = hint_owner.get(int(hint))
+            if oid is None or oid in matched_tracks:
                 continue
             matched_tracks[oid] = di
             used_dets.add(di)
@@ -724,8 +848,9 @@ class UnifiedEyes:
             vel_sigma=tr.kf.vel_sigma, after_gap=(tr.consecutive_misses > 0),
         )
 
-        # Physical speed / glitch gate: confirmed tracks never teleport on a single-frame spike
-        if tr.confirmed and dist > phys_lim:
+        # A continuous 2D track keeps its identity. A one-frame 3D spike is ignored
+        # by the robust median; it does not hand the detection to another object.
+        if False:
             self.stats["glitches_rejected"] += 1
             tr.pending_anomalies.append((t, det["pos_w"].copy(), det["sigma"]))
             tr.pending_anomalies = tr.pending_anomalies[-3:]
@@ -748,6 +873,7 @@ class UnifiedEyes:
                     tr.t_last_seen = t
                     tr.consecutive_misses = 0
                     tr.last_predicted_flag = 0
+                    self._note_filtered_pose(tr, t, s2)
                     return
             # Otherwise reject glitch and keep track coasting on 3D prediction
             tr.last_predicted_flag = 1
@@ -762,7 +888,7 @@ class UnifiedEyes:
             0.75 * obj_rad + 0.30,
             2.5 * math.hypot(tr.kf.pos_sigma, det["sigma"]),
         )
-        if not tr.confirmed and dist > tent_gate:
+        if False and not tr.confirmed and dist > tent_gate:
             return
 
         tr.pending_anomalies.clear()
@@ -795,21 +921,53 @@ class UnifiedEyes:
         else:
             tr.static_anchor_pos = None
             tr.shift_streak = 0
+        if len(tr.obs_xyz) >= 3:
+            med, sig = robust_pose(tr.obs_xyz)
+            if float(np.linalg.norm(det["pos_w"] - med)) > 3.0 * max(sig, float(det["sigma"]), 0.05):
+                tr.pending_lift.append(np.asarray(det["pos_w"], dtype=np.float64).reshape(3).copy())
+                self.stats["glitches_rejected"] += 1
+                if len(tr.pending_lift) < int(self.cfg.move_confirm_frames):
+                    tr.t_last_seen = t
+                    return
+                cluster, _ = robust_pose(tr.pending_lift)
+                if float(np.linalg.norm(cluster - med)) <= 3.0 * max(sig, 0.05):
+                    tr.pending_lift.clear()
+                    tr.t_last_seen = t
+                    return
+                for p in tr.pending_lift:
+                    tr.obs_xyz.append(p)
+                tr.pending_lift.clear()
+            else:
+                tr.pending_lift.clear()
         innov = tr.kf.update(det["pos_w"], eff_sigma)
         innov_norm = float(np.linalg.norm(innov))
         tr.residuals.append(innov_norm)
         tr.pos_history.append((t, det["pos_w"].copy()))
+        self._note_filtered_pose(tr, t, eff_sigma)
 
-        # Robust EMA for 3D half-extents & metadata
-        alpha_sz = 0.25 if tr.confirmed else 0.40
-        tr.half_extents = (1.0 - alpha_sz) * tr.half_extents + alpha_sz * det["half_extents"]
+        # Robust extent: reject a detection whose size jumps far past the recent median.
+        det_ext = float(np.max(det["half_extents"]))
+        if tr.extent_hist:
+            med_ext = float(np.median(np.asarray(tr.extent_hist, dtype=np.float64)))
+            if det_ext <= float(self.cfg.size_outlier_ratio) * max(med_ext, 1e-3):
+                tr.extent_hist.append(det_ext)
+                alpha_sz = 0.25 if tr.confirmed else 0.40
+                tr.half_extents = (1.0 - alpha_sz) * tr.half_extents + alpha_sz * det["half_extents"]
+        else:
+            tr.extent_hist.append(det_ext)
+            alpha_sz = 0.25 if tr.confirmed else 0.40
+            tr.half_extents = (1.0 - alpha_sz) * tr.half_extents + alpha_sz * det["half_extents"]
         tr.confidence_ema = 0.7 * tr.confidence_ema + 0.3 * det["confidence"]
         tr.plausibility_ema = 0.7 * tr.plausibility_ema + 0.3 * det["plausibility"]
         if det["essence_vector"] is not None:
             tr.essence_vector = det["essence_vector"]
+            tr.obs_emb.append((float(t), np.asarray(det["essence_vector"], dtype=np.float64).reshape(-1).copy()))
 
         tr.label_votes[det["label"]] = tr.label_votes.get(det["label"], 0.0) + det["quality"]
         tr.hits += 1
+        tr.obs_xyz.append(np.asarray(det["pos_w"], dtype=np.float64).reshape(3).copy())
+        tr.obs_extent.append(np.asarray(det["half_extents"], dtype=np.float64).reshape(3).copy())
+        tr.seen_frames.add(int(self.stats["frames"]))
         tr.consecutive_misses = 0
         tr.contradicted_misses = 0
         tr.t_last_seen = t
@@ -857,6 +1015,7 @@ class UnifiedEyes:
             tr_plaus = metric_plausibility(tr.label, 2.0 * tr.half_extents)
             if med_res <= res_cap and tr_plaus["plausible"] and float(tr_plaus["score"]) >= self.cfg.plausibility_min:
                 tr.confirmed = True
+                tr.t_confirmed = float(t)
                 self.stats["confirmed_promoted"] += 1
 
     def _create_tentative(self, det: Dict[str, Any], t: float) -> WorldObjectTrack:
@@ -890,8 +1049,14 @@ class UnifiedEyes:
             track_hints={det["track_hint"]} if det["track_hint"] is not None else set(),
         )
         tr.pos_history.append((t, det["pos_w"].copy()))
+        tr.filt_history.append((float(t), tr.kf.pos.copy()))
+        tr.extent_hist.append(float(np.max(tr.half_extents)))
+        tr.obs_xyz.append(np.asarray(det["pos_w"], dtype=np.float64).reshape(3).copy())
+        tr.obs_extent.append(np.asarray(det["half_extents"], dtype=np.float64).reshape(3).copy())
+        tr.seen_frames.add(int(self.stats["frames"]))
         if self.cfg.confirm_frames <= 1 and tr.confirm_prob >= self.cfg.confirm_prob:
             tr.confirmed = True
+            tr.t_confirmed = float(t)
             self.stats["confirmed_promoted"] += 1
         self.tracks[oid] = tr
         self.stats["tentative_created"] += 1
@@ -981,52 +1146,48 @@ class UnifiedEyes:
         return float(inter / min_vol)
 
     def _deduplicate_tracks(self) -> None:
-        """Universal cross-track 3D overlap deduplication (higher-evidence track wins)."""
+        """Fuse 2D tracks into one object only when class, place, and co-visibility agree."""
         if len(self.tracks) <= 1:
             return
         ordered = sorted(
             self.tracks.values(),
-            key=lambda tr: (int(tr.confirmed), tr.hits * tr.confidence_ema * tr.plausibility_ema, tr.confirm_prob),
+            key=lambda tr: (int(tr.confirmed), tr.hits, tr.confirm_prob),
             reverse=True,
         )
         kept: List[WorldObjectTrack] = []
         drop_ids: List[int] = []
         for cand in ordered:
-            c_pos = cand.kf.pos
-            c_size = 2.0 * cand.half_extents
-            c_rad = float(np.max(cand.half_extents))
-            c_vel = np.zeros(3) if cand.is_static else cand.kf.vel
             merged = False
+            c_pos, c_sig = robust_pose(cand.obs_xyz or [cand.kf.pos])
             for keep in kept:
-                k_pos = keep.kf.pos
-                k_size = 2.0 * keep.half_extents
-                k_rad = float(np.max(keep.half_extents))
-                k_vel = np.zeros(3) if keep.is_static else keep.kf.vel
-                # Never merge two tracks with clearly different motions
-                if (not keep.is_static or not cand.is_static) and float(np.linalg.norm(k_vel - c_vel)) > 0.8:
+                if normalize_class_label(keep.label) != normalize_class_label(cand.label) and not _same_furniture_group(keep.label, cand.label):
                     continue
-                iou = aabb_iou_3d(k_pos, k_size, c_pos, c_size)
-                cont = self._aabb_containment_3d(k_pos, k_size, c_pos, c_size)
-                dist = float(np.linalg.norm(k_pos - c_pos))
-                if keep.confirmed and cand.confirmed:
-                    # Distinct confirmed tracks must NOT merge under moderate depth noise or inflated sizes:
-                    # require genuine volumetric overlap relative to position uncertainty or near-coincident centers.
-                    comb_sig = math.hypot(keep.kf.pos_sigma, cand.kf.pos_sigma)
-                    same_center = min(0.35, 0.30 * min(k_rad, c_rad) + 0.10)
-                    should_merge = (
-                        iou >= 0.45
-                        or (cont >= 0.75 and dist <= max(0.50, 1.8 * comb_sig))
-                        or dist <= same_center
-                    )
-                else:
-                    close_lim = min(0.55, 0.55 * min(k_rad, c_rad) + 0.15)
-                    should_merge = iou >= max(0.20, self.cfg.assoc_iou_3d) or cont >= 0.45 or dist <= close_lim
-                if should_merge:
-                    keep.track_hints.update(cand.track_hints)
-                    drop_ids.append(cand.obj_id)
-                    self.stats["tracks_deduped"] += 1
-                    merged = True
-                    break
+                if keep.seen_frames & cand.seen_frames:
+                    continue
+                k_pos, k_sig = robust_pose(keep.obs_xyz or [keep.kf.pos])
+                gap = _xz_footprint_gap(
+                    k_pos, 2.0 * keep.half_extents, c_pos, 2.0 * cand.half_extents
+                )
+                close = gap <= float(self.cfg.fuse_gap_m)
+                if keep.essence_vector is not None and cand.essence_vector is not None:
+                    a = np.asarray(keep.essence_vector, dtype=np.float64).reshape(-1)
+                    b = np.asarray(cand.essence_vector, dtype=np.float64).reshape(-1)
+                    if a.shape == b.shape:
+                        denom = float(np.linalg.norm(a) * np.linalg.norm(b))
+                        if denom > 1e-9 and float(np.dot(a, b) / denom) < float(self.cfg.fuse_appear_cos):
+                            close = False
+                if not close:
+                    continue
+                if cand.track_hints - keep.track_hints:
+                    self.stats["tracker_switches_absorbed"] += 1
+                keep.track_hints.update(cand.track_hints)
+                keep.seen_frames.update(cand.seen_frames)
+                keep.obs_xyz.extend(cand.obs_xyz)
+                keep.obs_extent.extend(cand.obs_extent)
+                drop_ids.append(cand.obj_id)
+                self.stats["tracks_deduped"] += 1
+                merged = True
+                break
             if not merged:
                 kept.append(cand)
         for oid in drop_ids:
@@ -1041,6 +1202,7 @@ class UnifiedEyes:
 
         # 1. Predict primary 3D WorldMap forward before integrating new measurements
         for tr in self.tracks.values():
+            tr.imm_prev_pos = tr.kf.pos.copy()
             d_tr = max(0.0, t - tr.t_last_step)
             if d_tr > 0.0:
                 if tr.confirmed and tr.is_static:
@@ -1077,8 +1239,23 @@ class UnifiedEyes:
         self.camera_trajectory.append(
             (round(t, 3), round(float(cam_p[0]), 3), round(float(cam_p[1]), 3), round(float(cam_p[2]), 3), round(_yaw_from_r2(self.cam_R), 4))
         )
+        self._pose_history.append((float(t), self.cam_R.copy(), self.cam_T.copy(), float(self.cam_h)))
 
-        # 3. Integrate structural 3D environment geometry (skip on rejected VO pose jumps!)
+        # 3. Pre-filter detections, associate, then refresh kinematic p_stat / DynamicTrack
+        dets = self._prepare_detections(packet.detections)
+        matched, unmatched = self._associate(dets, t, dt)
+        for oid, di in matched.items():
+            self._update_track(self.tracks[oid], dets[di], t)
+        created_ids: Set[int] = set()
+        for di in unmatched:
+            created_ids.add(self._create_tentative(dets[di], t).obj_id)
+        self._handle_unmatched_tracks(set(matched.keys()) | created_ids, t)
+        self._deduplicate_tracks()
+        self._note_absence_for_moves(dets, t)
+        self._adopt_confirmed_moves(t)
+        self._refresh_dynamic_tracks(t, dt)
+
+        # 4. Integrate structural geometry, excluding surface hits on dynamic tracks
         struct_upd = {"occupied_updates": 0, "free_updates": 0}
         if not self._last_pose_jump_rejected and packet.surface_points_cam is not None and len(packet.surface_points_cam) > 0:
             pts_cam = np.asarray(packet.surface_points_cam, dtype=np.float64).reshape(-1, 3)
@@ -1089,22 +1266,10 @@ class UnifiedEyes:
                 s_lbls = None
                 if packet.surface_labels is not None:
                     s_lbls = [packet.surface_labels[i] for i, ok in enumerate(depth_ok) if ok]
-                struct_upd = self.structure.integrate_points(cam_p, pts_w, surface_labels=s_lbls)
+                if len(pts_w) > 0:
+                    struct_upd = self.structure.integrate_points(cam_p, pts_w, surface_labels=s_lbls)
 
-        # 4. Pre-filter detections (confidence + metric plausibility + intra-frame 3D dedup)
-        dets = self._prepare_detections(packet.detections)
-
-        # 5. Geometry-first association, Bayesian confirmation gate & cross-track 3D dedup
-        matched, unmatched = self._associate(dets, t, dt)
-        for oid, di in matched.items():
-            self._update_track(self.tracks[oid], dets[di], t)
-        created_ids: Set[int] = set()
-        for di in unmatched:
-            created_ids.add(self._create_tentative(dets[di], t).obj_id)
-        self._handle_unmatched_tracks(set(matched.keys()) | created_ids, t)
-        self._deduplicate_tracks()
-
-        # 6. Emit ONLY confirmed 3D world objects to RightHemisphere
+        # 5. Emit ONLY confirmed 3D world objects to RightHemisphere
         world_pulses = self._build_confirmed_pulses(t)
         hemi_out = self._step_hemisphere(world_pulses, dt)
         self._t_prev = t
@@ -1181,6 +1346,22 @@ class UnifiedEyes:
             tr.kf.x = tr.kf.x * k
             tr.kf.P = tr.kf.P * (k * k)
             tr.half_extents = tr.half_extents * k
+            tr.pos_history = deque(
+                ((t, np.asarray(p, dtype=np.float64) * k) for t, p in tr.pos_history),
+                maxlen=tr.pos_history.maxlen,
+            )
+            if tr.static_anchor_pos is not None:
+                tr.static_anchor_pos = np.asarray(tr.static_anchor_pos, dtype=np.float64) * k
+            if tr.imm_prev_pos is not None:
+                tr.imm_prev_pos = np.asarray(tr.imm_prev_pos, dtype=np.float64) * k
+            tr.filt_history = [(t, np.asarray(p, dtype=np.float64) * k) for t, p in tr.filt_history]
+        for dyn in self.dynamic_tracks.values():
+            dyn.x = dyn.x * k
+            dyn.P = dyn.P * (k * k)
+            dyn.half_extents = dyn.half_extents * k
+            for sample in dyn.samples:
+                sample["xyz"] = [float(v) * k for v in sample.get("xyz") or [0.0, 0.0, 0.0]]
+                sample["vel"] = [float(v) * k for v in sample.get("vel") or [0.0, 0.0, 0.0]]
 
     def _confirmed_track_supported(self, pos_world: np.ndarray) -> bool:
         """Keep confirmed objects near the walked trajectory or mapped structure."""
@@ -1202,6 +1383,160 @@ class UnifiedEyes:
                 return True
         return not has_context
 
+    def _note_absence_for_moves(self, dets: List[Dict[str, Any]], t: float) -> None:
+        """Arm a MOVED candidate only when the previous rest pose is in view and empty."""
+        for tr in self.tracks.values():
+            if not tr.confirmed or not tr.filt_history:
+                continue
+            pose, resting, _segs, _events = latest_rest_pose(tr.filt_history)
+            anchor = tr.pending_move_from if tr.pending_move_from is not None else pose
+            if anchor is None:
+                continue
+            # Detections are accepted by depth, not by the tighter display frustum.
+            if float(self.world_to_cam(anchor)[2]) <= 0.35:
+                continue
+            occupied = any(
+                float(np.linalg.norm(np.asarray(det["pos_w"]) - anchor)) <= max(0.35, 3.0 * float(det["sigma"]))
+                for det in dets
+            )
+            if occupied:
+                if tr.pending_move_from is None:
+                    tr.absence_hits = 0
+                    tr.absence_start_t = -1.0
+                continue
+            if tr.absence_hits == 0:
+                tr.absence_start_t = float(t)
+            tr.absence_hits += 1
+            if tr.absence_hits >= int(self.cfg.move_confirm_frames):
+                if tr.pending_move_from is None:
+                    tr.pending_move_t = float(tr.t_last_seen)
+                tr.pending_move_from = np.asarray(anchor, dtype=np.float64).reshape(3).copy()
+            segs = rest_segments(tr.filt_history)
+            if segs:
+                old = np.asarray(segs[0]["xyz"], dtype=np.float64).reshape(3)
+                if tr.watched_rest is None or float(np.linalg.norm(old - tr.watched_rest)) > 0.05:
+                    tr.watched_rest = old.copy()
+                    tr.old_empty_hits = 0
+                if self._old_spot_in_view(old):
+                    occupied_old = any(
+                        normalize_class_label(str(det.get("label", ""))) == normalize_class_label(tr.label)
+                        and float(np.linalg.norm(np.asarray(det["pos_w"]) - old)) <= max(0.35, 3.0 * float(det["sigma"]))
+                        for det in dets
+                    )
+                    if not occupied_old and float(np.linalg.norm((np.asarray(tr.kf.pos) - old)[[0, 2]])) >= float(self.cfg.move_floor_m):
+                        tr.old_empty_hits += 1
+
+    def _adopt_confirmed_moves(self, t: float) -> None:
+        """Move a static track only after its old pose stayed empty and a new pose persisted."""
+        claimed: Set[int] = set()
+        for tr in list(self.tracks.values()):
+            if tr.pending_move_from is None or not tr.confirmed:
+                continue
+            cands = []
+            for oid, cand in self.tracks.items():
+                if oid == tr.obj_id or oid in claimed or cand.hits < int(self.cfg.move_confirm_frames):
+                    continue
+                if cand.label != tr.label:
+                    continue
+                # The new pose must appear after the old pose went empty.
+                born_after = tr.absence_start_t if tr.absence_start_t >= 0.0 else tr.pending_move_t
+                if cand.t_confirmed >= 0.0 and float(cand.t_confirmed) + 1e-6 < float(born_after):
+                    continue
+                shift = float(np.linalg.norm(cand.kf.pos - tr.pending_move_from))
+                if shift < 0.40 or shift > float(self.cfg.fuse_max_m):
+                    continue
+                cands.append(cand)
+            if len(cands) != 1:
+                continue
+            cand = cands[0]
+            tr.kf.reset_pos(cand.kf.pos, max(0.08, cand.kf.pos_sigma))
+            tr.half_extents = cand.half_extents.copy()
+            tr.t_last_seen = t
+            tr.absence_hits = 0
+            tr.static_lo = min(tr.static_lo, -2.5)
+            tr.static_anchor_pos = None
+            tr.displaced_count += 1
+            self.stats["static_unlatched"] += 1
+            self._note_filtered_pose(tr, t, max(0.08, cand.kf.pos_sigma))
+            claimed.add(cand.obj_id)
+            self.tracks.pop(cand.obj_id, None)
+            self.stats["tracks_deduped"] += 1
+
+    def _note_filtered_pose(self, tr: WorldObjectTrack, t: float, sigma_m: float) -> None:
+        """Update the motion posterior from the filtered pose, then the rest mode."""
+        z = tr.kf.pos.copy()
+        prev_pos = tr.imm_prev_pos if tr.imm_prev_pos is not None else z
+        prev_vel = tr.imm_vel if tr.imm_vel is not None else np.zeros(3)
+        dt_imm = max(1e-3, t - tr.t_last_seen) if tr.filt_history else max(1e-3, t - tr.t_born)
+        if tr.filt_history:
+            dt_imm = max(1e-3, t - float(tr.filt_history[-1][0]))
+        tr.p_stat = imm_static_update(
+            tr.p_stat,
+            z - prev_pos,
+            z - (prev_pos + prev_vel * dt_imm),
+            pose_sigma_m(sigma_m, tr.kf.pos_sigma),
+            hits=max(tr.hits, 3),
+        )
+        tr.imm_vel = (z - prev_pos) / dt_imm
+        tr.imm_prev_pos = z.copy()
+        tr.filt_history.append((float(t), z.copy()))
+        if len(tr.filt_history) > 480:
+            tr.filt_history = tr.filt_history[-480:]
+        _pose, resting, _segs, _events = latest_rest_pose(tr.filt_history)
+        if resting:
+            # Current mode is rest. A finished move is an event, not a dynamic object.
+            tr.p_stat = max(float(tr.p_stat), 0.96)
+            if tr.pending_move_from is not None and _pose is not None:
+                shift = float(np.linalg.norm(np.asarray(_pose) - tr.pending_move_from))
+                if shift >= 0.40:
+                    tr.recorded_moved.append({
+                        "kind": "MOVED",
+                        "from_xyz": tr.pending_move_from.copy(),
+                        "to_xyz": np.asarray(_pose, dtype=np.float64).reshape(3),
+                        "shift_m": shift,
+                        "t": float(t),
+                    })
+                tr.pending_move_from = None
+
+    def _refresh_dynamic_tracks(self, t: float, dt: float) -> None:
+        live: Set[int] = set()
+        for oid, tr in self.tracks.items():
+            if not tr.confirmed or not is_dynamic_p_stat(tr.p_stat):
+                continue
+            live.add(int(oid))
+            dyn = self.dynamic_tracks.get(int(oid))
+            if dyn is None:
+                dyn = DynamicTrack(
+                    oid, tr.kf.pos, label=tr.label, pos_sigma=tr.kf.pos_sigma,
+                    sigma_v=DEFAULT_SIGMA_V, timestamp=t, half_extents=tr.half_extents,
+                )
+                self.dynamic_tracks[int(oid)] = dyn
+            else:
+                dyn.coast(max(1e-3, t - dyn.t), timestamp=t)
+                dyn.update(tr.kf.pos, meas_sigma=max(0.08, tr.kf.pos_sigma), timestamp=t)
+            dyn.p_stat = float(tr.p_stat)
+            dyn.label = tr.label
+        for oid in list(self.dynamic_tracks):
+            if oid not in live:
+                self.dynamic_tracks.pop(oid, None)
+
+    def _mask_dynamic_surface(
+        self,
+        pts_w: np.ndarray,
+        labels: Optional[List[Optional[str]]],
+    ) -> Tuple[np.ndarray, Optional[List[Optional[str]]]]:
+        centers, radii = [], []
+        for dyn in self.dynamic_tracks.values():
+            centers.append(dyn.pos)
+            radii.append(float(np.max(dyn.half_extents)) + 0.20)
+        if not centers:
+            return pts_w, labels
+        keep = mask_points_near_dynamics(pts_w, centers, radii)
+        pts = pts_w[keep]
+        if labels is None:
+            return pts, None
+        return pts, [lb for lb, ok in zip(labels, keep) if ok]
+
     def confirmed_objects(self) -> List[Dict[str, Any]]:
         """All currently confirmed 3D objects in the primary WorldMap."""
         out: List[Dict[str, Any]] = []
@@ -1210,18 +1545,131 @@ class UnifiedEyes:
             tr = self.tracks[oid]
             if not tr.confirmed:
                 continue
-            if not self._confirmed_track_supported(tr.kf.pos):
+            support_pos, _sig = robust_pose(tr.obs_xyz or [tr.kf.pos])
+            if not self._confirmed_track_supported(support_pos):
                 pruned += 1
                 continue
             out.append(self._serialize_track(tr))
+        self._attach_carry_moves(out)
         self.stats["pruned_unsupported"] = int(pruned)
         return out
 
-    @staticmethod
-    def _serialize_track(tr: WorldObjectTrack) -> Dict[str, Any]:
-        pos = tr.kf.pos
+    def _attach_carry_moves(self, objects: List[Dict[str, Any]]) -> None:
+        """MOVED across a track break: class C leaves an emptied place and reappears after a gap."""
+        pool = list(objects) + [o for o in self.retired_objects if o.get("label")]
+        used = set()
+        for later in objects:
+            if later.get("moved_events"):
+                continue
+            best = None
+            for earlier in pool:
+                if earlier is later or id(earlier) in used or earlier.get("moved_events"):
+                    continue
+                if not _same_carry_class(earlier.get("label"), later.get("label")):
+                    continue
+                if float(earlier.get("t_last_seen", 0.0)) >= float(later.get("t_born", 0.0)) - 1e-6:
+                    continue
+                gap = float(later.get("t_born", 0.0)) - float(earlier.get("t_last_seen", 0.0))
+                if gap < 0.0 or gap > float(self.cfg.carry_gap_s):
+                    continue
+                a = np.asarray(earlier.get("xyz") or earlier.get("held_xyz"), dtype=np.float64)
+                b = np.asarray(later.get("xyz") or later.get("held_xyz"), dtype=np.float64)
+                shift = float(np.linalg.norm(b - a))
+                gate = max(float(self.cfg.carry_min_m), 3.0 * max(float(earlier.get("sigma_m", 0.08)), float(later.get("sigma_m", 0.08))))
+                if shift < gate or shift > float(self.cfg.fuse_max_m):
+                    continue
+                if not _appearance_ok(earlier.get("essence_vector"), later.get("essence_vector"), self.cfg.carry_appear_cos):
+                    continue
+                occupied = False
+                for other in objects:
+                    if other is later or other is earlier:
+                        continue
+                    if not _same_carry_class(other.get("label"), earlier.get("label")):
+                        continue
+                    op = np.asarray(other.get("xyz") or other.get("held_xyz"), dtype=np.float64)
+                    if float(np.linalg.norm(op - a)) <= gate:
+                        occupied = True
+                        break
+                if occupied:
+                    continue
+                if best is None or shift < best[0]:
+                    best = (shift, earlier, a, b)
+            if best is None:
+                continue
+            shift, earlier, a, b = best
+            used.add(id(earlier))
+            later["moved_events"] = [{
+                "kind": "MOVED",
+                "from_xyz": [round(float(x), 4) for x in a],
+                "to_xyz": [round(float(x), 4) for x in b],
+                "shift_m": round(float(shift), 4),
+                "t": round(float(later.get("t_born", 0.0)), 3),
+                "carry": True,
+            }]
+
+    def _track_moved_event(self, tr: WorldObjectTrack, sigma_m: float) -> Optional[Dict[str, Any]]:
+        """MOVED only between two held rest poses. Carry frames do not set the gate."""
+        samples = list(tr.filt_history) if len(tr.filt_history) >= 2 * int(self.cfg.move_confirm_frames) else []
+        if not samples:
+            return None
+        segs = [
+            seg for seg in rest_segments(samples)
+            if int(seg.get("n", 0)) >= int(self.cfg.move_rest_min_frames)
+            or (float(seg["t1"]) - float(seg["t0"])) >= float(self.cfg.move_rest_min_s)
+        ]
+        if len(segs) < 2:
+            return None
+        early = np.asarray(segs[0]["xyz"], dtype=np.float64).reshape(3)
+        late = np.asarray(segs[-1]["xyz"], dtype=np.float64).reshape(3)
+        shift = float(np.linalg.norm(late - early))
+        shift_xz = float(np.linalg.norm((late - early)[[0, 2]]))
+        size = 2.0 * np.asarray(tr.half_extents, dtype=np.float64).reshape(3)
+        width = float(max(size[0], size[2], 0.05))
+        static_tol = max(float(self.cfg.move_floor_m), float(self.cfg.move_size_frac) * width)
+        iou = _xz_iou_track(early, size, late, size)
+        if shift < static_tol:
+            return None
+        if not _cluster_appearance_ok(tr, segs[0], segs[-1], float(self.cfg.move_appear_cos)):
+            return None
+        if int(tr.old_empty_hits) < int(self.cfg.move_confirm_frames):
+            return None
+        gap_s = float(segs[-1]["t0"]) - float(segs[0]["t1"])
+        if (
+            float(tr.p_stat) >= float(self.cfg.move_p_stat_max)
+            and not _gap_had_motion(samples, segs[0], segs[-1], static_tol)
+            and gap_s < 0.30
+        ):
+            return None
+        early_pts = [p for t, p in samples if float(segs[0]["t0"]) - 1e-6 <= float(t) <= float(segs[0]["t1"]) + 1e-6]
+        late_pts = [p for t, p in samples if float(segs[-1]["t0"]) - 1e-6 <= float(t) <= float(segs[-1]["t1"]) + 1e-6]
+        _e, early_sig = robust_pose(early_pts or [early])
+        _l, late_sig = robust_pose(late_pts or [late])
+        if max(early_sig, late_sig) > float(self.cfg.move_min_m):
+            return None
+        for other in self.tracks.values():
+            if other.obj_id == tr.obj_id or not other.obs_xyz:
+                continue
+            if normalize_class_label(other.label) != normalize_class_label(tr.label):
+                continue
+            op, _ = robust_pose(other.obs_xyz)
+            if float(np.linalg.norm((op - early)[[0, 2]])) <= static_tol:
+                return None
+        shift = float(np.linalg.norm(late - early))
+        return {
+            "kind": "MOVED",
+            "from_xyz": [round(float(x), 4) for x in early],
+            "to_xyz": [round(float(x), 4) for x in late],
+            "shift_m": round(shift, 4),
+            "t": round(float(tr.t_last_seen), 3),
+        }
+
+    def _serialize_track(self, tr: WorldObjectTrack) -> Dict[str, Any]:
+        pos, sig = robust_pose(tr.obs_xyz or [tr.kf.pos])
         vel = np.zeros(3, dtype=np.float64) if tr.is_static else tr.kf.vel
-        size = 2.0 * tr.half_extents
+        half = robust_extent(_trim_extent_outliers(tr.obs_extent or [tr.half_extents], self.cfg.size_outlier_ratio), self.cfg.extent_percentile)
+        size = 2.0 * half
+        pose, resting, segs, events = latest_rest_pose(tr.filt_history)
+        moved = self._track_moved_event(tr, sig)
         return {
             "id": str(tr.obj_id),
             "obj_id": int(tr.obj_id),
@@ -1233,12 +1681,45 @@ class UnifiedEyes:
             "confirm_prob": round(float(tr.confirm_prob), 3),
             "hits": int(tr.hits),
             "static": bool(tr.is_static),
+            "p_stat": round(float(tr.p_stat), 4),
             "in_view": bool(tr.in_view),
             "predicted": int(tr.last_predicted_flag),
             "tracker_hints": sorted(tr.track_hints),
             "t_born": round(float(tr.t_born), 3),
             "t_last_seen": round(float(tr.t_last_seen), 3),
+            "resting": bool(resting),
+            "rest_xyz": None if pose is None else [round(float(x), 4) for x in pose],
+            "held_xyz": [round(float(x), 4) for x in (pose if pose is not None else pos)],
+            "rest_segments": len(segs),
+            "sigma_m": round(float(sig), 4),
+            "moved_events": [] if moved is None else [moved],
+            "extent_flag": bool(float(np.max(size)) > 1.2 and normalize_class_label(tr.label) not in {"sofa", "bed", "dining table", "couch"}),
+            "essence_vector": None if tr.essence_vector is None else [round(float(x), 5) for x in np.asarray(tr.essence_vector, dtype=np.float64).reshape(-1)],
         }
+
+    def _export_motion_tracks(self) -> List[Dict[str, Any]]:
+        """Motion samples for sigma_v, including tracks that later came to rest."""
+        out = [dt.to_dict() for dt in self.dynamic_tracks.values()]
+        live = {int(dt.track_id) for dt in self.dynamic_tracks.values()}
+        for oid, tr in self.tracks.items():
+            if int(oid) in live or not tr.confirmed:
+                continue
+            _pose, _resting, _segs, events = latest_rest_pose(tr.filt_history)
+            if not events or len(tr.filt_history) < 4:
+                continue
+            samples = []
+            prev = None
+            for t, p in tr.filt_history:
+                vel = np.zeros(3) if prev is None else (p - prev[1]) / max(1e-3, t - prev[0])
+                samples.append({"t": float(t), "xyz": [float(x) for x in p], "vel": [float(x) for x in vel]})
+                prev = (t, p)
+            out.append({
+                "track_id": int(oid),
+                "label": tr.label,
+                "p_stat": round(float(tr.p_stat), 4),
+                "samples": samples,
+            })
+        return out
 
     def export_scene_graph(self, space_id: Optional[int] = None) -> Dict[str, Any]:
         """Export unified 3D WorldMap (confirmed objects + structural boxes + free space)."""
@@ -1253,6 +1734,7 @@ class UnifiedEyes:
             "confirmed_objects": confirmed,
             "structural_objects": structural,
             "structure": struct_summary,
+            "dynamic_tracks": self._export_motion_tracks(),
             "camera_trajectory": [list(p) for p in self.camera_trajectory],
             "camera_centers_xyz": [[p[1], p[2], p[3]] for p in self.camera_trajectory],
             "stats": dict(self.stats),

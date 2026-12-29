@@ -22,6 +22,17 @@ def log(*a):
     print(f'[{(time.time() - T0) / 60:5.1f} мин]', *a, flush=True)
 
 
+DUMP_OBSERVATIONS = E('HVWE_DUMP_OBSERVATIONS', '')
+if '--dump-observations' in sys.argv:
+    _di = sys.argv.index('--dump-observations')
+    if _di + 1 >= len(sys.argv):
+        raise SystemExit('usage: --dump-observations PATH')
+    DUMP_OBSERVATIONS = sys.argv[_di + 1]
+OBS_DUMP = []
+SURF_DUMP = []
+if DUMP_OBSERVATIONS:
+    from hvwe.visual_embed import embed_crop
+
 VIDEO = E('HVWE_VIDEO', '')
 if any(c in VIDEO for c in '*?['):
     _m = sorted(glob.glob(VIDEO, recursive=True))
@@ -214,8 +225,12 @@ def depth(rgb, return_focal=False):
 
 import ultralytics
 _tdir = os.path.join(os.path.dirname(ultralytics.__file__), 'cfg', 'trackers')
-TRK = os.path.join(WORK, 'botsort_reid.yaml')
-open(TRK, 'w').write(open(os.path.join(_tdir, 'botsort.yaml')).read().replace('with_reid: False', 'with_reid: True'))
+_botsort = open(os.path.join(_tdir, 'botsort.yaml')).read()
+if 'with_reid:' in _botsort:
+    TRK = os.path.join(WORK, 'botsort_reid.yaml')
+    open(TRK, 'w').write(_botsort.replace('with_reid: False', 'with_reid: True'))
+else:
+    TRK = os.path.join(_tdir, 'bytetrack.yaml')
 pose_net = YOLO(CFG['pose'])
 obj_net = YOLO(CFG['yolo'])
 VOCAB = build_universal_vocab(
@@ -912,9 +927,11 @@ try:
                             if all(math.hypot(wd[0] - d[0], wd[1] - d[1]) > 1.0 for d in stab.exit_zones):
                                 stab.exit_zones.append((float(wd[0]), float(wd[1]), max(0.8, wm)))
                     center_c = np.array([X[0], X[1] + (0.5 * hm if L is not None else 0.0), X[2]], dtype=np.float64)
+                    _emb = embed_crop(frame, (x1, y1, x2, y2)) if DUMP_OBSERVATIONS else None
                     dets_3d.append(Detection3D(
                         label=cl, center_cam=center_c, half_extents=np.array([wm / 2, hm / 2, wm / 2], dtype=np.float64),
                         confidence=float(c), track_hint=int(OBJ_BASE + oid), uncertainty_m=float(sg),
+                        essence_vector=_emb,
                         bbox_2d=(float(x1), float(y1), float(x2), float(y2)),
                     ))
                     pl = _pulse(OBJ_BASE + oid, X, (wm / 2, hm / 2, wm / 2), cl, c)
@@ -948,6 +965,44 @@ try:
                         surface_points_cam=_surf_arr, surface_labels=_surf_lbls if _surf_arr is not None else None,
                         bg_flow=bg, camera_pose_world=_cam_pose_override, is_blur=False,
                     ))
+                    if DUMP_OBSERVATIONS:
+                        SURF_DUMP.append({
+                            't': float(t),
+                            'points': np.zeros((0, 3), np.float32) if _surf_arr is None else np.asarray(_surf_arr, dtype=np.float32),
+                            'labels': list(_surf_lbls),
+                        })
+                        _pose_row = {
+                            't': float(t),
+                            'cam_R': np.asarray(unified.cam_R, dtype=np.float64).reshape(-1),
+                            'cam_T': np.asarray(unified.cam_T, dtype=np.float64).reshape(-1),
+                            'cam_h': float(unified.cam_h),
+                            'cam_R3': None if unified.cam_R3 is None else np.asarray(unified.cam_R3, dtype=np.float64).reshape(-1),
+                            'cam_T3': None if unified.cam_T3 is None else np.asarray(unified.cam_T3, dtype=np.float64).reshape(-1),
+                        }
+                        if not dets_3d:
+                            OBS_DUMP.append({**_pose_row, 'label': '', 'conf': 0.0, 'track_id': -2,
+                                             'bbox': np.zeros(4, np.float32), 'center_cam': np.zeros(3, np.float32),
+                                             'xyz': np.zeros(3, np.float32), 'extent': np.zeros(3, np.float32),
+                                             'sigma': 0.0, 'embedding': None})
+                        for _det in dets_3d:
+                            _xyz = unified.cam_to_world(np.asarray(_det.center_cam, dtype=np.float64).reshape(1, 3))[0]
+                            _sig = None if _det.essence_vector is None else np.asarray(_det.essence_vector, dtype=np.float32).reshape(-1)
+                            _emb = _sig
+                            if str(_det.label) == 'person' and _det.bbox_2d is not None:
+                                _emb = embed_crop(frame, _det.bbox_2d)
+                            OBS_DUMP.append({
+                                **_pose_row,
+                                'label': str(_det.label),
+                                'conf': float(_det.confidence),
+                                'track_id': -1 if _det.track_hint is None else int(_det.track_hint),
+                                'bbox': np.asarray(_det.bbox_2d if _det.bbox_2d is not None else [0, 0, 0, 0], dtype=np.float32),
+                                'center_cam': np.asarray(_det.center_cam, dtype=np.float32).reshape(3),
+                                'xyz': np.asarray(_xyz, dtype=np.float32).reshape(3),
+                                'extent': (2.0 * np.asarray(_det.half_extents, dtype=np.float32).reshape(3)),
+                                'sigma': float(_det.uncertainty_m),
+                                'embedding': _emb,
+                                'person_signature': _sig if str(_det.label) == 'person' else None,
+                            })
                     outp = _u_step['confirmed_pulses']
                 if not CFG['eyes_only']:
                     _th0 = time.perf_counter()
@@ -1187,6 +1242,10 @@ UNIFIED_SG = unified.export_scene_graph(space_id=int(getattr(hemisphere, 'curren
 if not CFG['eyes_only']:
     unified.sync_to_workspace(hemisphere, space_id=UNIFIED_SG['space_id'])
 json.dump(UNIFIED_SG, open(os.path.join(OUT, 'unified_scene_graph.json'), 'w'), ensure_ascii=False, indent=1, default=str)
+if DUMP_OBSERVATIONS:
+    from hvwe.obs_dump import write_observation_dump
+    write_observation_dump(DUMP_OBSERVATIONS, OBS_DUMP, surfaces=SURF_DUMP, structure=UNIFIED_SG.get('structure') or {})
+    log('observation dump', DUMP_OBSERVATIONS, 'n=', len(OBS_DUMP))
 HEMI_SLEEP = hemisphere.sleep_consolidate(strategist=_strat) if not CFG['eyes_only'] else {}
 HEMI_SUMMARY = {
     'db_path': DB_WORLD,

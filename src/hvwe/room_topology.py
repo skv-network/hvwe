@@ -29,6 +29,7 @@ class RoomTopologyConfig:
     traj_reach_dilation_cells: int = 2
     traj_max_dist_m: float = 4.5
     max_portal_half_width_m: float = 0.70
+    min_portal_width_m: float = 0.60
     saddle_pinch_ratio: float = 0.72
     max_object_snap_dist_m: float = 1.20
 
@@ -483,6 +484,8 @@ def segment_rooms_from_structure(
     for (ra, rb), pts_p in sorted(portal_cells.items()):
         p_arr = np.asarray(pts_p, dtype=np.float64)
         span = float(np.linalg.norm(p_arr.max(axis=0) - p_arr.min(axis=0))) + vs
+        if span < float(cfg.min_portal_width_m):
+            continue
         portals.append(
             RoomPortal(
                 room_a=ra,
@@ -585,6 +588,8 @@ def segment_rooms_from_structure(
     for (ra, rb), pts_t in sorted(traj_pair_pts.items()):
         pa = np.asarray(pts_t, dtype=np.float64)
         span = float(np.linalg.norm(pa.max(axis=0) - pa.min(axis=0))) + vs
+        if span < float(cfg.min_portal_width_m):
+            continue
         portals.append(
             RoomPortal(
                 room_a=ra,

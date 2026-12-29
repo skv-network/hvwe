@@ -34,6 +34,17 @@ from hvwe.deep_sleep import (
     EpisodeData,
     _norm_label,
 )
+from hvwe.world_state import (
+    DEFAULT_SIGMA_V,
+    MAX_SIGMA_V,
+    MIN_SIGMA_V,
+    MotionPrior,
+    WorldStateStore,
+    fit_sigma_v,
+    forecast_nll,
+    forecast_pairs,
+    split_held_out_tracks,
+)
 
 
 # ------------------------------------------------------------------ config & data
@@ -122,6 +133,13 @@ class CalibrationGateResult:
     candidate_by_visit: Dict[str, float] = field(default_factory=dict)
     calibrations: Dict[str, ContextCalibration] = field(default_factory=dict)
     tickets: List[UnexplainedResidualTicket] = field(default_factory=list)
+    sigma_v: float = 1.25
+    sigma_v_accepted: bool = False
+    forecast_nll_baseline: float = 0.0
+    forecast_nll_candidate: float = 0.0
+    forecast_err_baseline: float = 0.0
+    forecast_err_candidate: float = 0.0
+    sigma_v_reason: str = ""
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -133,6 +151,13 @@ class CalibrationGateResult:
             "candidate_by_visit": {k: round(float(v), 5) for k, v in self.candidate_by_visit.items()},
             "calibrations": {k: v.to_dict() for k, v in self.calibrations.items()},
             "tickets": [t.to_dict() for t in self.tickets],
+            "sigma_v": round(float(self.sigma_v), 5),
+            "sigma_v_accepted": bool(self.sigma_v_accepted),
+            "forecast_nll_baseline": round(float(self.forecast_nll_baseline), 5),
+            "forecast_nll_candidate": round(float(self.forecast_nll_candidate), 5),
+            "forecast_err_baseline": round(float(self.forecast_err_baseline), 5),
+            "forecast_err_candidate": round(float(self.forecast_err_candidate), 5),
+            "sigma_v_reason": str(self.sigma_v_reason),
         }
 
 
@@ -489,12 +514,20 @@ class BayesianSleepCalibrator:
 
         base_by_visit, residuals_by_ctx, _ = self._score_and_collect_replay(raw_episodes, current_cals)
         if not base_by_visit:
+            motion = self.calibrate_motion_and_gate(raw_episodes, conn)
             return CalibrationGateResult(
                 accepted=False,
                 reason="insufficient_visits",
                 baseline_mean_surprise=0.0,
                 candidate_mean_surprise=0.0,
                 calibrations=current_cals,
+                sigma_v=float(motion["sigma_v"]),
+                sigma_v_accepted=bool(motion["accepted"]),
+                forecast_nll_baseline=float(motion["baseline_nll"]),
+                forecast_nll_candidate=float(motion["candidate_nll"]),
+                forecast_err_baseline=float(motion["baseline_err"]),
+                forecast_err_candidate=float(motion["candidate_err"]),
+                sigma_v_reason=str(motion.get("reason") or ""),
             )
 
         candidate_cals = (
@@ -506,6 +539,7 @@ class BayesianSleepCalibrator:
 
         common_visits = sorted(set(base_by_visit) & set(cand_by_visit))
         if not common_visits:
+            motion = self.calibrate_motion_and_gate(raw_episodes, conn)
             return CalibrationGateResult(
                 accepted=False,
                 reason="no_comparable_visits",
@@ -513,6 +547,13 @@ class BayesianSleepCalibrator:
                 candidate_mean_surprise=0.0,
                 baseline_by_visit=base_by_visit,
                 calibrations=current_cals,
+                sigma_v=float(motion["sigma_v"]),
+                sigma_v_accepted=bool(motion["accepted"]),
+                forecast_nll_baseline=float(motion["baseline_nll"]),
+                forecast_nll_candidate=float(motion["candidate_nll"]),
+                forecast_err_baseline=float(motion["baseline_err"]),
+                forecast_err_candidate=float(motion["candidate_err"]),
+                sigma_v_reason=str(motion.get("reason") or ""),
             )
 
         # Equal-weight mean across visits
@@ -575,6 +616,8 @@ class BayesianSleepCalibrator:
                     )
                 )
 
+        motion = self.calibrate_motion_and_gate(raw_episodes, conn)
+
         if accepted:
             save_calibrations(conn, candidate_cals)
             updated_best = dict(stored_best)
@@ -604,4 +647,91 @@ class BayesianSleepCalibrator:
             candidate_by_visit=cand_by_visit,
             calibrations=candidate_cals if accepted else current_cals,
             tickets=tickets,
+            sigma_v=float(motion["sigma_v"]),
+            sigma_v_accepted=bool(motion["accepted"]),
+            forecast_nll_baseline=float(motion["baseline_nll"]),
+            forecast_nll_candidate=float(motion["candidate_nll"]),
+            forecast_err_baseline=float(motion["baseline_err"]),
+            forecast_err_candidate=float(motion["candidate_err"]),
+            sigma_v_reason=str(motion.get("reason") or ""),
         )
+
+    def _collect_dynamic_tracks(self, raw_episodes: Sequence[EpisodeData]) -> List[Dict[str, Any]]:
+        tracks: List[Dict[str, Any]] = []
+        for ep in raw_episodes:
+            for tr in getattr(ep, "dynamic_tracks", None) or []:
+                if tr.get("samples"):
+                    tracks.append(tr)
+        return tracks
+
+    def calibrate_motion_and_gate(
+        self,
+        raw_episodes: Sequence[EpisodeData],
+        conn: sqlite3.Connection,
+        horizon_s: float = 0.5,
+    ) -> Dict[str, Any]:
+        """Fit sigma_v on dynamic tracks; accept only if held-out 0.5–1.0 s forecast NLL strictly improves."""
+        store = WorldStateStore(conn)
+        tracks = self._collect_dynamic_tracks(raw_episodes)
+        baseline_prior = store.load_prior("global")
+        base_sv = float(baseline_prior.sigma_v if baseline_prior.n_obs > 0 else DEFAULT_SIGMA_V)
+        empty = {
+            "accepted": False, "sigma_v": base_sv, "baseline_nll": 0.0, "candidate_nll": 0.0,
+            "baseline_err": 0.0, "candidate_err": 0.0, "reason": "no_dynamic_tracks",
+        }
+        if not tracks:
+            return empty
+        pair_n = sum(len(forecast_pairs(tr.get("samples") or [], horizon_s=horizon_s)) for tr in tracks)
+        if pair_n <= 0:
+            empty["reason"] = "insufficient_forecast_pairs"
+            return empty
+
+        # Hierarchical keys: global, then per space when enough samples exist.
+        by_space: Dict[str, List[Dict[str, Any]]] = {"global": list(tracks)}
+        for ep in raw_episodes:
+            key = f"mode:{str(ep.geometry_mode or 'pose_6dof')}|space:{int(ep.space_id)}"
+            for tr in getattr(ep, "dynamic_tracks", None) or []:
+                if tr.get("samples"):
+                    by_space.setdefault(key, []).append(tr)
+
+        train, held = split_held_out_tracks(tracks)
+        eval_set = held if held else tracks
+        fitted = fit_sigma_v(train, horizon_s=horizon_s)
+        # Empirical Bayes shrink toward the parent default / stored prior.
+        n = max(1, sum(len(t.get("samples") or []) for t in train))
+        k = float(self.cfg.shrinkage_k)
+        cand_sv = float(np.clip((n * fitted + k * base_sv) / (n + k), MIN_SIGMA_V, MAX_SIGMA_V))
+
+        base_nll, base_err, n_base = forecast_nll(eval_set, base_sv, horizon_s=horizon_s)
+        cand_nll, cand_err, n_cand = forecast_nll(eval_set, cand_sv, horizon_s=horizon_s)
+        accepted = bool(n_base > 0 and n_cand > 0 and cand_nll < base_nll)
+        sigma_v = cand_sv if accepted else base_sv
+        if accepted:
+            speeds = []
+            for tr in tracks:
+                for s in tr.get("samples") or []:
+                    speeds.append(float(np.linalg.norm(s.get("vel") or [0.0, 0.0, 0.0])))
+            store.save_prior(MotionPrior(
+                context_key="global",
+                sigma_v=sigma_v,
+                speed_mean=float(np.mean(speeds) if speeds else 0.0),
+                speed_std=float(np.std(speeds) if speeds else 0.0),
+                n_obs=int(n),
+            ))
+            for key, group in by_space.items():
+                if key == "global" or len(group) < 1:
+                    continue
+                g_train, _ = split_held_out_tracks(group)
+                g_fit = fit_sigma_v(g_train, horizon_s=horizon_s)
+                g_n = max(1, sum(len(t.get("samples") or []) for t in g_train))
+                g_sv = float(np.clip((g_n * g_fit + k * sigma_v) / (g_n + k), MIN_SIGMA_V, MAX_SIGMA_V))
+                store.save_prior(MotionPrior(context_key=key, sigma_v=g_sv, n_obs=int(g_n)))
+        return {
+            "accepted": accepted,
+            "sigma_v": sigma_v,
+            "baseline_nll": base_nll,
+            "candidate_nll": cand_nll,
+            "baseline_err": base_err,
+            "candidate_err": cand_err,
+            "reason": "accepted" if accepted else "no_gain",
+        }

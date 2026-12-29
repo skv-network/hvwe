@@ -23,6 +23,14 @@ from .structure_primitives import (
     xz_from_structure_dict,
     xyz_from_structure_dict,
 )
+from .world_state import (
+    WorldStateStore,
+    filter_static_objects,
+    is_dynamic_p_stat,
+    is_static_anchor,
+    object_p_stat,
+    transform_dynamic_tracks,
+)
 
 
 @dataclass
@@ -37,6 +45,11 @@ class DeepSleepConfig:
     moved_min_dist_m: float = 0.35
     moved_max_geom_dist_m: float = 3.5
     moved_visual_cos_thresh: float = 0.75
+    moved_fallback_cos_thresh: float = 0.55
+    move_floor_m: float = 0.32
+    move_size_frac: float = 0.55
+    move_iou_static: float = 0.25
+    moved_size_ratio_max: float = 1.8
     static_presence_thresh: float = 0.65
     static_stability_thresh: float = 0.70
     static_min_visits: int = 2
@@ -104,6 +117,7 @@ class EpisodeData:
     floor_y_world: Optional[float] = None
     geometry_mode: str = "pose_6dof"
     floor_level: Optional[int] = None
+    dynamic_tracks: List[Dict[str, Any]] = field(default_factory=list)
 
 
 @dataclass
@@ -293,6 +307,50 @@ def _label_group(label: str) -> str:
 
 def _labels_compatible(a: str, b: str) -> bool:
     return _label_group(a) == _label_group(b)
+
+
+def _xz_dist(a: np.ndarray, b: np.ndarray) -> float:
+    d = np.asarray(a, dtype=np.float64).reshape(3) - np.asarray(b, dtype=np.float64).reshape(3)
+    return float(np.linalg.norm(d[[0, 2]]))
+
+
+def _horiz_width(size: Any) -> float:
+    s = np.asarray(size if size is not None else [0.4, 0.4, 0.4], dtype=np.float64).reshape(3)
+    return float(max(s[0], s[2], 0.05))
+
+
+def _static_tol(cfg: Any, combined_sigma: float, width_m: float = 0.0) -> float:
+    _ = combined_sigma
+    return float(max(cfg.move_floor_m, cfg.move_size_frac * float(width_m)))
+
+
+def _xz_iou(xyz_a: np.ndarray, size_a: Any, xyz_b: np.ndarray, size_b: Any) -> float:
+    a = np.asarray(xyz_a, dtype=np.float64).reshape(3)
+    b = np.asarray(xyz_b, dtype=np.float64).reshape(3)
+    sa = np.asarray(size_a if size_a is not None else [0.4, 0.4, 0.4], dtype=np.float64).reshape(3)
+    sb = np.asarray(size_b if size_b is not None else [0.4, 0.4, 0.4], dtype=np.float64).reshape(3)
+    lo = np.maximum(a[[0, 2]] - 0.5 * sa[[0, 2]], b[[0, 2]] - 0.5 * sb[[0, 2]])
+    hi = np.minimum(a[[0, 2]] + 0.5 * sa[[0, 2]], b[[0, 2]] + 0.5 * sb[[0, 2]])
+    inter = float(np.prod(np.maximum(0.0, hi - lo)))
+    area = float(sa[0] * sa[2] + sb[0] * sb[2] - inter)
+    return 0.0 if area <= 1e-9 else inter / area
+
+
+def _size_compatible(lm: Any, obj: Any, ratio_max: float) -> bool:
+    a = float(np.max(np.asarray(getattr(lm, "size", [0.4, 0.4, 0.4]), dtype=np.float64)))
+    b = float(np.max(np.asarray(obj.size, dtype=np.float64)))
+    if a <= 1e-6 or b <= 1e-6:
+        return False
+    return max(a, b) / min(a, b) <= float(ratio_max)
+
+
+def _appearance_allows_move(lm: Any, obj: Any, thresh: float) -> bool:
+    """Require appearance agreement only when both sides carry an embedding."""
+    if lm.visual_emb is None or obj.visual_emb is None:
+        return True
+    if np.asarray(lm.visual_emb).shape != np.asarray(obj.visual_emb).shape:
+        return True
+    return _cosine_sim(lm.visual_emb, obj.visual_emb) >= float(thresh)
 
 
 def _aabb_iou_3d(
@@ -624,7 +682,19 @@ def episode_from_scene_graph(
     if raw_objs is None:
         raw_objs = [o for o in (sg.get("objects") or []) if not o.get("structural")]
     for obj in raw_objs or []:
-        xyz = obj.get("xyz") or obj.get("pos") or [0.0, 0.0, 0.0]
+        p_stat = object_p_stat(obj, default=(0.0 if obj.get("static") is False else 1.0))
+        rest_xyz = obj.get("rest_xyz")
+        # Sleep consumes the latest rest pose. Exclude only a track that is
+        # still moving at the end and never came to rest.
+        # Store every fused object at its last held pose. resting=false is not a reason to drop furniture.
+        # A walking agent is not a landmark.
+        label = str(obj.get("label") or obj.get("name") or "object").strip().lower()
+        if label in {"person", "walker"} and obj.get("resting") is False:
+            continue
+        held = obj.get("held_xyz") or rest_xyz or obj.get("xyz") or obj.get("pos")
+        if held is None and is_dynamic_p_stat(p_stat) and "resting" not in obj:
+            continue
+        xyz = held or [0.0, 0.0, 0.0]
         size = obj.get("size") or [0.4, 0.4, 0.4]
         objs.append(
             EpisodeObject(
@@ -634,6 +704,8 @@ def episode_from_scene_graph(
                 sigma_m=float(obj.get("sigma_m", obj.get("uncertainty_m", 0.25)) or 0.25),
                 confidence=float(obj.get("confidence", 0.85) or 0.85),
                 obs_count=int(obj.get("hits", obj.get("obs_count", 1)) or 1),
+                visual_emb=None if obj.get("essence_vector") is None else np.asarray(obj.get("essence_vector"), dtype=np.float64),
+                metadata={"p_stat": float(p_stat)},
             )
         )
     traj = sg.get("camera_trajectory")
@@ -650,6 +722,7 @@ def episode_from_scene_graph(
         voxel_size_m=float(st.get("voxel_size_m", 0.2) or 0.2),
         floor_y_world=None if st.get("floor_y_world") is None else float(st.get("floor_y_world")),
         geometry_mode=str(sg.get("geometry_mode") or geometry_mode),
+        dynamic_tracks=list(sg.get("dynamic_tracks") or []),
     )
 
 
@@ -668,6 +741,7 @@ class DeepSleepConsolidator:
         self.world_history = world_history
         self.config = config or DeepSleepConfig()
         self._init_schema()
+        self.world_state = WorldStateStore(self.conn)
 
     def _init_schema(self) -> None:
         self.conn.execute(
@@ -1793,6 +1867,9 @@ class DeepSleepConsolidator:
             floor_y_world=new_floor_y,
             geometry_mode=episode.geometry_mode,
             floor_level=episode.floor_level,
+            dynamic_tracks=transform_dynamic_tracks(
+                getattr(episode, "dynamic_tracks", []) or [], R, t_xz, float(dy)
+            ),
         )
 
     def _align_structural_se2(
@@ -2185,11 +2262,24 @@ class DeepSleepConsolidator:
         if not episode.objects:
             return episode, AlignmentInfo(status="unaligned", method="landmark_se2", reason="empty_episode")
 
-        # Candidate same-label correspondences (mem_idx, ep_idx)
+        # Candidate same-label correspondences (mem_idx, ep_idx); walls handled above.
+        first_reloc = all(int(lm.visits_seen) <= 1 for lm in mem) if mem else True
         cands: List[Tuple[int, int]] = []
         for li, lm in enumerate(mem):
+            if not is_static_anchor(
+                1.0, int(lm.visits_seen), first_reloc=first_reloc,
+                confidence=float(lm.confidence), moved_count=int(lm.moved_count),
+            ):
+                continue
             lm_lbl = _norm_label(lm.label)
             for oi, obj in enumerate(episode.objects):
+                if is_dynamic_p_stat(object_p_stat(obj)):
+                    continue
+                if not is_static_anchor(
+                    object_p_stat(obj), 1, first_reloc=True,
+                    confidence=float(obj.confidence), moved_count=0,
+                ):
+                    continue
                 if _norm_label(obj.label) == lm_lbl:
                     cands.append((li, oi))
 
@@ -2605,6 +2695,7 @@ class DeepSleepConsolidator:
             floor_y_world=episode.floor_y_world,
             geometry_mode=episode.geometry_mode,
             floor_level=episode.floor_level,
+            dynamic_tracks=list(getattr(episode, "dynamic_tracks", []) or []),
         )
 
     def consolidate_episode(self, episode: EpisodeData) -> SleepReport:
@@ -2613,6 +2704,30 @@ class DeepSleepConsolidator:
         space_id = int(episode.space_id)
         ts = float(episode.timestamp)
         prior_episodes = self._count_prior_episodes(space_id)
+
+        # Cross-session matching uses the full fused object list at each object's last held pose.
+        static_objs = [
+            obj for obj in episode.objects
+            if str(obj.label).strip().lower() not in {"person", "walker"}
+        ]
+        if getattr(episode, "dynamic_tracks", None):
+            self.world_state.save_tracks(episode.episode_id, space_id, episode.dynamic_tracks)
+        episode = EpisodeData(
+            episode_id=episode.episode_id,
+            space_id=episode.space_id,
+            timestamp=episode.timestamp,
+            objects=static_objs,
+            structure=episode.structure,
+            observed_bounds=episode.observed_bounds,
+            camera_trajectory=episode.camera_trajectory,
+            wall_xz=episode.wall_xz,
+            floor_xz=episode.floor_xz,
+            voxel_size_m=episode.voxel_size_m,
+            floor_y_world=episode.floor_y_world,
+            geometry_mode=episode.geometry_mode,
+            floor_level=episode.floor_level,
+            dynamic_tracks=list(getattr(episode, "dynamic_tracks", []) or []),
+        )
 
         existing = self.get_landmarks(space_id=space_id)
         ep, align_info = self._align_episode_frame(episode, existing=existing)
@@ -2634,9 +2749,14 @@ class DeepSleepConsolidator:
             else (float(np.mean([o.sigma_m for o in ep.objects])) if ep.objects else 0.0)
         )
 
-        # 1. Same-frame Mahalanobis + AABB IoU matching (skipped when episode frame is unaligned)
-        candidates: List[Tuple[float, int, int]] = []
-        if not is_unaligned:
+        # 1. Hungarian match on class + place + appearance. Identical items match by place.
+        matched_lms: set = set()
+        matched_objs: set = set()
+        merged_count = 0
+        updated_delta: Dict[str, Any] = {}
+        pairs: List[Tuple[int, int]] = []
+        if not is_unaligned and existing and ep.objects:
+            cost = np.full((len(existing), len(ep.objects)), 1e6, dtype=np.float64)
             for li, lm in enumerate(existing):
                 lm_lbl = _norm_label(lm.label)
                 for oi, obj in enumerate(ep.objects):
@@ -2644,29 +2764,66 @@ class DeepSleepConsolidator:
                         continue
                     dist = float(np.linalg.norm(obj.xyz - lm.xyz))
                     comb_sigma = math.sqrt(lm.sigma_m ** 2 + obj.sigma_m ** 2)
-                    d_maha = dist / max(1e-6, comb_sigma)
-                    iou = _aabb_iou_3d(lm.xyz, lm.size, obj.xyz, obj.size)
-                    if (d_maha <= cfg.mahalanobis_thresh and dist <= cfg.max_match_dist_m) or (
-                        iou >= cfg.iou_thresh and dist <= cfg.max_match_dist_m * 1.5
-                    ):
-                        # Small tie-breaker preferring exact label over synonym group match
-                        lbl_pen = 0.0 if _norm_label(obj.label) == lm_lbl else 0.15
-                        score = d_maha - iou + lbl_pen
-                        candidates.append((score, li, oi))
+                    appear = 0.0
+                    if lm.visual_emb is not None and obj.visual_emb is not None:
+                        appear = 1.0 - _cosine_sim(lm.visual_emb, obj.visual_emb)
+                    cost[li, oi] = dist / max(1e-6, comb_sigma) + appear
+            from .world_state import hungarian
+            for li, oi in hungarian(cost):
+                lm = existing[li]
+                obj = ep.objects[oi]
+                if not _labels_compatible(obj.label, lm.label):
+                    continue
+                dist = _xz_dist(obj.xyz, lm.xyz)
+                width = max(_horiz_width(lm.size), _horiz_width(obj.size))
+                static_tol = _static_tol(cfg, 0.0, width)
+                iou = _xz_iou(lm.xyz, lm.size, obj.xyz, obj.size)
+                if dist < static_tol or (iou > cfg.move_iou_static and dist < static_tol):
+                    pairs.append((li, oi))
+                elif (
+                    dist <= cfg.moved_max_geom_dist_m
+                    and _appearance_allows_move(lm, obj, cfg.moved_fallback_cos_thresh)
+                    and self._is_position_observed(lm.xyz, ep)
+                ):
+                    pairs.append((li, oi))
 
-        candidates.sort(key=lambda x: x[0])
-        matched_lms: set = set()
-        matched_objs: set = set()
-        merged_count = 0
-        updated_delta: Dict[str, Any] = {}
-
-        for _score, li, oi in candidates:
-            if li in matched_lms or oi in matched_objs:
-                continue
+        moved_lms: set = set()
+        moved_objs: set = set()
+        preserved_anomalies: List[Dict[str, Any]] = []
+        for li, oi in pairs:
             matched_lms.add(li)
             matched_objs.add(oi)
             lm = existing[li]
-            self._fuse_landmark(lm, ep.objects[oi], ts)
+            obj = ep.objects[oi]
+            dist = _xz_dist(obj.xyz, lm.xyz)
+            width = max(_horiz_width(lm.size), _horiz_width(obj.size))
+            static_tol = _static_tol(cfg, 0.0, width)
+            iou = _xz_iou(lm.xyz, lm.size, obj.xyz, obj.size)
+            if dist >= static_tol:
+                moved_lms.add(li)
+                moved_objs.add(oi)
+                old_xyz = lm.xyz.copy()
+                lm.xyz = obj.xyz.copy()
+                lm.sigma_m = max(cfg.sigma_min_m, float(obj.sigma_m))
+                lm.moved_count += 1
+                lm.visits_seen += 1
+                lm.last_seen_ts = ts
+                lm.status = "moved"
+                preserved_anomalies.append({
+                    "kind": "MOVED_LANDMARK",
+                    "landmark_id": lm.landmark_id,
+                    "label": lm.label,
+                    "from_xyz": [round(float(x), 4) for x in old_xyz],
+                    "to_xyz": [round(float(x), 4) for x in lm.xyz],
+                    "shift_m": round(dist, 4),
+                })
+                updated_delta[lm.landmark_id] = {
+                    "label": lm.label,
+                    "xyz": [round(float(x), 4) for x in lm.xyz],
+                    "moved": True,
+                }
+                continue
+            self._fuse_landmark(lm, obj, ts)
             merged_count += 1
             updated_delta[lm.landmark_id] = {
                 "label": lm.label,
@@ -2677,7 +2834,6 @@ class DeepSleepConsolidator:
         # 2. Displaced matching (MOVED_LANDMARK)
         unmatched_lms = [i for i in range(len(existing)) if i not in matched_lms]
         unmatched_objs = [j for j in range(len(ep.objects)) if j not in matched_objs]
-        preserved_anomalies: List[Dict[str, Any]] = []
 
         # 2a. Visual embedding matching first (cos >= 0.75)
         emb_pairs: List[Tuple[float, int, int]] = []
@@ -2697,8 +2853,6 @@ class DeepSleepConsolidator:
                     emb_pairs.append((-csim, li, oi))
         emb_pairs.sort(key=lambda x: x[0])
 
-        moved_lms: set = set()
-        moved_objs: set = set()
         for neg_sim, li, oi in emb_pairs:
             if li in moved_lms or oi in moved_objs:
                 continue
@@ -2747,16 +2901,33 @@ class DeepSleepConsolidator:
 
             for lbl, l_list in rem_lms_by_lbl.items():
                 o_list = rem_objs_by_lbl.get(lbl, [])
-                if len(l_list) == 1 and len(o_list) == 1:
-                    li = l_list[0]
-                    oi = o_list[0]
-                    lm = existing[li]
-                    obj = ep.objects[oi]
-                    # If both have embeddings, they already failed the 0.75 threshold above.
-                    if lm.visual_emb is not None and obj.visual_emb is not None:
-                        continue
-                    dist = float(np.linalg.norm(obj.xyz - lm.xyz))
-                    if cfg.moved_min_dist_m <= dist <= cfg.moved_max_geom_dist_m and self._is_position_observed(lm.xyz, ep):
+                if l_list and o_list:
+                    cost = np.full((len(l_list), len(o_list)), 1e6, dtype=np.float64)
+                    for ii, li in enumerate(l_list):
+                        for jj, oi in enumerate(o_list):
+                            dist = float(np.linalg.norm(ep.objects[oi].xyz - existing[li].xyz))
+                            appear = 0.0
+                            if existing[li].visual_emb is not None and ep.objects[oi].visual_emb is not None:
+                                appear = 1.0 - _cosine_sim(existing[li].visual_emb, ep.objects[oi].visual_emb)
+                            cost[ii, jj] = dist + appear
+                    from .world_state import hungarian
+                    for ii, jj in hungarian(cost):
+                        li = l_list[ii]
+                        oi = o_list[jj]
+                        lm = existing[li]
+                        obj = ep.objects[oi]
+                        dist = _xz_dist(obj.xyz, lm.xyz)
+                        width = max(_horiz_width(lm.size), _horiz_width(obj.size))
+                        static_tol = _static_tol(cfg, 0.0, width)
+                        iou = _xz_iou(lm.xyz, lm.size, obj.xyz, obj.size)
+                        if not (static_tol <= dist <= cfg.moved_max_geom_dist_m and self._is_position_observed(lm.xyz, ep)):
+                            continue
+                        if not _appearance_allows_move(lm, obj, cfg.moved_fallback_cos_thresh):
+                            continue
+                        if lm.visual_emb is not None and obj.visual_emb is not None and _cosine_sim(lm.visual_emb, obj.visual_emb) < cfg.moved_fallback_cos_thresh:
+                            continue
+                        if li in moved_lms or oi in moved_objs:
+                            continue
                         moved_lms.add(li)
                         moved_objs.add(oi)
                         old_xyz = lm.xyz.copy()
@@ -2815,6 +2986,8 @@ class DeepSleepConsolidator:
         mem_struct = self.get_space_structure(space_id)
         for oi, obj in enumerate(ep.objects):
             if oi in matched_objs:
+                continue
+            if is_dynamic_p_stat(object_p_stat(obj)):
                 continue
             if not self._is_landmark_supported(obj.xyz, ep, mem_struct=mem_struct):
                 pruned_noise += 1
