@@ -23,6 +23,9 @@ DISP_SIGMA_K = 3.0
 DISP_FLOOR_M = 0.40
 FRAME_JUMP_M = 0.80
 IMM_OUTLIER_K = 8.0
+REST_DISP_M = 0.12
+REST_MIN_S = 0.40
+MOVE_EVENT_M = 0.40
 DEFAULT_SIGMA_V = 1.25
 MIN_SIGMA_V, MAX_SIGMA_V = 0.08, 4.0
 FORECAST_HORIZON_S = 0.50
@@ -112,6 +115,8 @@ def imm_static_update(
     inc = np.asarray(innov_cv, dtype=np.float64).reshape(3)
     ns = float(np.linalg.norm(ins))
     nc = float(np.linalg.norm(inc))
+    # An unexplained jump is not motion by itself. The next frames decide:
+    # if the static model then explains the new pose, the posterior recovers.
     if min(ns, nc) > IMM_OUTLIER_K * sig:
         return p
     s2 = sig * sig
@@ -135,6 +140,77 @@ def stationarity_probability(displacement_m: float, sigma_pose: float, n_obs: in
     x = disp / max(gate, 1e-6)
     # Within the 3*sigma_pose gate, stay above the 0.95 SE(2) anchor threshold.
     return float(np.clip(1.0 - 0.04 * (x ** 2), 0.96, 1.0))
+
+
+def rest_segments(
+    samples: Sequence[Tuple[float, np.ndarray]],
+    rest_disp_m: float = REST_DISP_M,
+    rest_min_s: float = REST_MIN_S,
+) -> List[Dict[str, Any]]:
+    """Split a filtered pose trace into rest segments.
+
+    A rest segment is a run whose poses stay within ``rest_disp_m`` for at
+    least ``rest_min_s``. The pose of a segment is the mean of its samples.
+    """
+    pts = [(float(t), np.asarray(p, dtype=np.float64).reshape(3)) for t, p in samples]
+    if len(pts) < 2:
+        return []
+    out: List[Dict[str, Any]] = []
+    i = 0
+    n = len(pts)
+    while i < n:
+        j = i
+        origin = pts[i][1]
+        while j + 1 < n and float(np.linalg.norm(pts[j + 1][1] - origin)) <= float(rest_disp_m):
+            j += 1
+        dur = pts[j][0] - pts[i][0]
+        if j > i and dur >= float(rest_min_s):
+            chunk = np.stack([pts[k][1] for k in range(i, j + 1)], axis=0)
+            pose = chunk.mean(axis=0)
+            out.append({
+                "t0": pts[i][0],
+                "t1": pts[j][0],
+                "xyz": pose,
+                "n": int(j - i + 1),
+            })
+            i = j + 1
+        else:
+            i += 1
+    return out
+
+
+def moved_events(
+    segments: Sequence[Dict[str, Any]],
+    move_m: float = MOVE_EVENT_M,
+) -> List[Dict[str, Any]]:
+    events: List[Dict[str, Any]] = []
+    for a, b in zip(segments, segments[1:]):
+        pa = np.asarray(a["xyz"], dtype=np.float64).reshape(3)
+        pb = np.asarray(b["xyz"], dtype=np.float64).reshape(3)
+        shift = float(np.linalg.norm(pb - pa))
+        if shift >= float(move_m):
+            events.append({
+                "kind": "MOVED",
+                "from_xyz": pa,
+                "to_xyz": pb,
+                "shift_m": shift,
+                "t": float(b["t0"]),
+            })
+    return events
+
+
+def latest_rest_pose(
+    samples: Sequence[Tuple[float, np.ndarray]],
+) -> Tuple[Optional[np.ndarray], bool, List[Dict[str, Any]], List[Dict[str, Any]]]:
+    """Return (rest pose, resting_at_end, segments, moved events)."""
+    segs = rest_segments(samples)
+    events = moved_events(segs)
+    if not segs or not samples:
+        return None, False, segs, events
+    t_end = float(samples[-1][0])
+    resting = (t_end - float(segs[-1]["t1"])) <= 1e-6
+    pose = np.asarray(segs[-1]["xyz"], dtype=np.float64).reshape(3)
+    return pose, resting, segs, events
 
 
 def is_dynamic_p_stat(p_stat: float) -> bool:

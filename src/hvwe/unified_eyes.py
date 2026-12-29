@@ -36,6 +36,7 @@ from .world_state import (
     DynamicTrack,
     imm_static_update,
     is_dynamic_p_stat,
+    latest_rest_pose,
     mask_points_near_dynamics,
     pose_sigma_m,
 )
@@ -206,6 +207,7 @@ class WorldObjectTrack:
     p_stat: float = 0.72
     imm_prev_pos: Optional[np.ndarray] = None
     imm_vel: Optional[np.ndarray] = None
+    filt_history: List[Tuple[float, np.ndarray]] = field(default_factory=list)
 
     @property
     def label(self) -> str:
@@ -760,6 +762,7 @@ class UnifiedEyes:
                     tr.t_last_seen = t
                     tr.consecutive_misses = 0
                     tr.last_predicted_flag = 0
+                    self._note_filtered_pose(tr, t, s2)
                     return
             # Otherwise reject glitch and keep track coasting on 3D prediction
             tr.last_predicted_flag = 1
@@ -811,18 +814,7 @@ class UnifiedEyes:
         innov_norm = float(np.linalg.norm(innov))
         tr.residuals.append(innov_norm)
         tr.pos_history.append((t, det["pos_w"].copy()))
-        z = np.asarray(det["pos_w"], dtype=np.float64).reshape(3)
-        prev_pos = tr.imm_prev_pos if tr.imm_prev_pos is not None else tr.kf.pos.copy()
-        prev_vel = tr.imm_vel if tr.imm_vel is not None else np.zeros(3)
-        dt_imm = max(1e-3, t - tr.t_last_seen)
-        tr.p_stat = imm_static_update(
-            tr.p_stat,
-            z - prev_pos,
-            z - (prev_pos + prev_vel * dt_imm),
-            pose_sigma_m(eff_sigma, tr.kf.pos_sigma),
-            hits=tr.hits + 1,
-        )
-        tr.imm_vel = (tr.kf.pos - prev_pos) / dt_imm
+        self._note_filtered_pose(tr, t, eff_sigma)
 
         # Robust EMA for 3D half-extents & metadata
         alpha_sz = 0.25 if tr.confirmed else 0.40
@@ -914,6 +906,7 @@ class UnifiedEyes:
             track_hints={det["track_hint"]} if det["track_hint"] is not None else set(),
         )
         tr.pos_history.append((t, det["pos_w"].copy()))
+        tr.filt_history.append((float(t), tr.kf.pos.copy()))
         if self.cfg.confirm_frames <= 1 and tr.confirm_prob >= self.cfg.confirm_prob:
             tr.confirmed = True
             self.stats["confirmed_promoted"] += 1
@@ -1126,7 +1119,6 @@ class UnifiedEyes:
                 s_lbls = None
                 if packet.surface_labels is not None:
                     s_lbls = [packet.surface_labels[i] for i, ok in enumerate(depth_ok) if ok]
-                pts_w, s_lbls = self._mask_dynamic_surface(pts_w, s_lbls)
                 if len(pts_w) > 0:
                     struct_upd = self.structure.integrate_points(cam_p, pts_w, surface_labels=s_lbls)
 
@@ -1213,6 +1205,9 @@ class UnifiedEyes:
             )
             if tr.static_anchor_pos is not None:
                 tr.static_anchor_pos = np.asarray(tr.static_anchor_pos, dtype=np.float64) * k
+            if tr.imm_prev_pos is not None:
+                tr.imm_prev_pos = np.asarray(tr.imm_prev_pos, dtype=np.float64) * k
+            tr.filt_history = [(t, np.asarray(p, dtype=np.float64) * k) for t, p in tr.filt_history]
         for dyn in self.dynamic_tracks.values():
             dyn.x = dyn.x * k
             dyn.P = dyn.P * (k * k)
@@ -1240,6 +1235,31 @@ class UnifiedEyes:
             if float(np.min(np.linalg.norm(cov - p[[0, 2]][None, :], axis=1))) <= radius:
                 return True
         return not has_context
+
+    def _note_filtered_pose(self, tr: WorldObjectTrack, t: float, sigma_m: float) -> None:
+        """Update the motion posterior from the filtered pose, then the rest mode."""
+        z = tr.kf.pos.copy()
+        prev_pos = tr.imm_prev_pos if tr.imm_prev_pos is not None else z
+        prev_vel = tr.imm_vel if tr.imm_vel is not None else np.zeros(3)
+        dt_imm = max(1e-3, t - tr.t_last_seen) if tr.filt_history else max(1e-3, t - tr.t_born)
+        if tr.filt_history:
+            dt_imm = max(1e-3, t - float(tr.filt_history[-1][0]))
+        tr.p_stat = imm_static_update(
+            tr.p_stat,
+            z - prev_pos,
+            z - (prev_pos + prev_vel * dt_imm),
+            pose_sigma_m(sigma_m, tr.kf.pos_sigma),
+            hits=max(tr.hits, 3),
+        )
+        tr.imm_vel = (z - prev_pos) / dt_imm
+        tr.imm_prev_pos = z.copy()
+        tr.filt_history.append((float(t), z.copy()))
+        if len(tr.filt_history) > 480:
+            tr.filt_history = tr.filt_history[-480:]
+        _pose, resting, _segs, _events = latest_rest_pose(tr.filt_history)
+        if resting:
+            # Current mode is rest. A finished move is an event, not a dynamic object.
+            tr.p_stat = max(float(tr.p_stat), 0.96)
 
     def _refresh_dynamic_tracks(self, t: float, dt: float) -> None:
         live: Set[int] = set()
@@ -1300,6 +1320,7 @@ class UnifiedEyes:
         pos = tr.kf.pos
         vel = np.zeros(3, dtype=np.float64) if tr.is_static else tr.kf.vel
         size = 2.0 * tr.half_extents
+        pose, resting, segs, events = latest_rest_pose(tr.filt_history)
         return {
             "id": str(tr.obj_id),
             "obj_id": int(tr.obj_id),
@@ -1317,7 +1338,44 @@ class UnifiedEyes:
             "tracker_hints": sorted(tr.track_hints),
             "t_born": round(float(tr.t_born), 3),
             "t_last_seen": round(float(tr.t_last_seen), 3),
+            "resting": bool(resting),
+            "rest_xyz": None if pose is None else [round(float(x), 4) for x in pose],
+            "rest_segments": len(segs),
+            "moved_events": [
+                {
+                    "kind": "MOVED",
+                    "from_xyz": [round(float(x), 4) for x in ev["from_xyz"]],
+                    "to_xyz": [round(float(x), 4) for x in ev["to_xyz"]],
+                    "shift_m": round(float(ev["shift_m"]), 4),
+                    "t": round(float(ev["t"]), 3),
+                }
+                for ev in events
+            ],
         }
+
+    def _export_motion_tracks(self) -> List[Dict[str, Any]]:
+        """Motion samples for sigma_v, including tracks that later came to rest."""
+        out = [dt.to_dict() for dt in self.dynamic_tracks.values()]
+        live = {int(dt.track_id) for dt in self.dynamic_tracks.values()}
+        for oid, tr in self.tracks.items():
+            if int(oid) in live or not tr.confirmed:
+                continue
+            _pose, _resting, _segs, events = latest_rest_pose(tr.filt_history)
+            if not events or len(tr.filt_history) < 4:
+                continue
+            samples = []
+            prev = None
+            for t, p in tr.filt_history:
+                vel = np.zeros(3) if prev is None else (p - prev[1]) / max(1e-3, t - prev[0])
+                samples.append({"t": float(t), "xyz": [float(x) for x in p], "vel": [float(x) for x in vel]})
+                prev = (t, p)
+            out.append({
+                "track_id": int(oid),
+                "label": tr.label,
+                "p_stat": round(float(tr.p_stat), 4),
+                "samples": samples,
+            })
+        return out
 
     def export_scene_graph(self, space_id: Optional[int] = None) -> Dict[str, Any]:
         """Export unified 3D WorldMap (confirmed objects + structural boxes + free space)."""
@@ -1332,7 +1390,7 @@ class UnifiedEyes:
             "confirmed_objects": confirmed,
             "structural_objects": structural,
             "structure": struct_summary,
-            "dynamic_tracks": [dt.to_dict() for dt in self.dynamic_tracks.values()],
+            "dynamic_tracks": self._export_motion_tracks(),
             "camera_trajectory": [list(p) for p in self.camera_trajectory],
             "camera_centers_xyz": [[p[1], p[2], p[3]] for p in self.camera_trajectory],
             "stats": dict(self.stats),

@@ -142,11 +142,13 @@ def test_moved_landmark_is_not_a_dynamic_track():
     assert int(dyn_n) == 0
 
 
-def _run_room_visit(yaw: float, T: np.ndarray, walkers: bool, seed: int) -> dict:
+def _run_room_visit(yaw: float, T: np.ndarray, walkers: bool, seed: int, world_state: bool = True) -> dict:
     rng = np.random.default_rng(seed)
     walls, floors = _rect_room_surfaces()
     cfg = UnifiedEyesConfig(fps=5.0, voxel_size_m=0.20, confirm_frames=3, confirm_prob=0.60, min_det_conf=0.20)
     eyes = UnifiedEyes(config=cfg)
+    if not world_state:
+        eyes._refresh_dynamic_tracks = lambda t, dt: None  # type: ignore[method-assign]
     R = _rot2(yaw)
     cam_h = 1.45
     n = 22
@@ -418,10 +420,103 @@ def test_hand_moved_object_goes_dynamic_neighbours_stay_static():
         eyes.step(FramePacket(timestamp=i * 0.2, detections=dets, camera_pose_world=(R, np.array([T[0], T[1], cam_h]))))
     by_label = {o["label"]: o for o in eyes.confirmed_objects()}
     assert "kettle" in by_label and "cup" in by_label
-    assert float(by_label["kettle"]["p_stat"]) < 0.5
+    assert by_label["kettle"]["resting"] is False
+    assert by_label["cup"]["resting"] is True
     assert float(by_label["cup"]["p_stat"]) > 0.5
-    assert any(tr.label == "kettle" for tr in eyes.dynamic_tracks.values())
     assert all(tr.label != "cup" for tr in eyes.dynamic_tracks.values())
+
+
+def _drive(eyes, xyz, t, R, T, cam_h, label="kettle", hint=1):
+    pc = _world_to_cam(np.asarray(xyz, dtype=np.float64).reshape(1, 3), R, T, cam_h)[0]
+    eyes.step(
+        FramePacket(
+            timestamp=t,
+            detections=[
+                Detection3D(
+                    label=label,
+                    center_cam=pc,
+                    half_extents=np.array([0.10, 0.14, 0.10]),
+                    confidence=0.93,
+                    track_hint=hint,
+                    uncertainty_m=0.07,
+                )
+            ],
+            camera_pose_world=(R, np.array([T[0], T[1], cam_h])),
+        )
+    )
+
+
+def test_moved_then_rest_is_static_at_new_pose_with_moved_event():
+    eyes = UnifiedEyes(config=UnifiedEyesConfig(fps=5.0, confirm_frames=3, confirm_prob=0.60, min_det_conf=0.20))
+    R = _rot2(0.0)
+    T = np.array([1.4, 1.2], dtype=np.float64)
+    cam_h = 1.45
+    home = np.array([0.7, 0.85, 2.2], dtype=np.float64)
+    for i in range(8):
+        _drive(eyes, home, i * 0.2, R, T, cam_h)
+    for i in range(8, 14):
+        _drive(eyes, home + np.array([0.18 * (i - 7), 0.0, 0.0]), i * 0.2, R, T, cam_h)
+    rest = home + np.array([0.18 * 6, 0.0, 0.0])
+    for i in range(14, 24):
+        _drive(eyes, rest, i * 0.2, R, T, cam_h)
+    obj = eyes.confirmed_objects()[0]
+    assert obj["resting"] is True
+    assert float(obj["p_stat"]) > 0.5
+    assert obj["moved_events"], "a finished move must leave a MOVED event"
+    assert float(np.linalg.norm(np.asarray(obj["rest_xyz"]) - rest)) < 0.25
+    ep = episode_from_scene_graph(eyes.export_scene_graph(), episode_id="moved", timestamp=1.0)
+    assert any(o.label == "kettle" for o in ep.objects)
+
+
+def test_track_still_moving_at_end_is_excluded_from_sleep():
+    eyes = UnifiedEyes(config=UnifiedEyesConfig(fps=5.0, confirm_frames=3, confirm_prob=0.60, min_det_conf=0.20))
+    R = _rot2(0.0)
+    T = np.array([1.4, 1.2], dtype=np.float64)
+    cam_h = 1.45
+    for i in range(10):
+        _drive(eyes, np.array([0.5 + 0.18 * i, 0.85, 2.2]), i * 0.2, R, T, cam_h, label="walker", hint=7)
+    obj = eyes.confirmed_objects()[0]
+    assert obj["resting"] is False
+    ep = episode_from_scene_graph(eyes.export_scene_graph(), episode_id="walk", timestamp=1.0)
+    assert all(o.label != "walker" for o in ep.objects)
+
+
+def test_posterior_recovers_after_a_jump_when_static_model_fits():
+    eyes = UnifiedEyes(config=UnifiedEyesConfig(fps=5.0, confirm_frames=3, confirm_prob=0.60, min_det_conf=0.20))
+    R = _rot2(0.0)
+    T = np.array([1.4, 1.2], dtype=np.float64)
+    cam_h = 1.45
+    home = np.array([0.8, 0.7, 1.6], dtype=np.float64)
+    for i in range(8):
+        _step_static_then(eyes, home, i * 0.2, R, T, cam_h)
+    jumped = home + np.array([1.6, 0.0, -1.1])
+    for i in range(8, 20):
+        _step_static_then(eyes, home, i * 0.2, R, T, cam_h, jump=jumped)
+    cab = eyes.confirmed_objects()[0]
+    assert float(cab["p_stat"]) > 0.5
+    assert cab["resting"] is True
+
+
+def test_room_partition_ignores_p_stat():
+    from hvwe.room_topology import segment_rooms_from_structure
+
+    sg_on = _run_room_visit(yaw=0.0, T=np.zeros(2), walkers=True, seed=3, world_state=True)
+    sg_off = _run_room_visit(yaw=0.0, T=np.zeros(2), walkers=True, seed=3, world_state=False)
+    assert sg_on["structure"].get("wall_xz") == sg_off["structure"].get("wall_xz")
+    assert sg_on["structure"].get("floor_xz") == sg_off["structure"].get("floor_xz")
+    rooms_on = segment_rooms_from_structure(
+        np.asarray(sg_on["structure"]["wall_xz"]),
+        np.asarray(sg_on["structure"]["floor_xz"]),
+        float(sg_on["structure"].get("voxel_size_m", 0.2)),
+        np.asarray(sg_on["camera_trajectory"]),
+    )
+    rooms_off = segment_rooms_from_structure(
+        np.asarray(sg_off["structure"]["wall_xz"]),
+        np.asarray(sg_off["structure"]["floor_xz"]),
+        float(sg_off["structure"].get("voxel_size_m", 0.2)),
+        np.asarray(sg_off["camera_trajectory"]),
+    )
+    assert [r.area_m2 for r in rooms_on.rooms] == [r.area_m2 for r in rooms_off.rooms]
 
 
 def test_raw_detection_spike_does_not_flip_static_track():

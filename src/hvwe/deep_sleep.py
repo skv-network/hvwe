@@ -634,9 +634,14 @@ def episode_from_scene_graph(
         raw_objs = [o for o in (sg.get("objects") or []) if not o.get("structural")]
     for obj in raw_objs or []:
         p_stat = object_p_stat(obj, default=(0.0 if obj.get("static") is False else 1.0))
-        if is_dynamic_p_stat(p_stat):
+        rest_xyz = obj.get("rest_xyz")
+        # Sleep consumes the latest rest pose. Exclude only a track that is
+        # still moving at the end and never came to rest.
+        if obj.get("resting") is False and rest_xyz is None:
             continue
-        xyz = obj.get("xyz") or obj.get("pos") or [0.0, 0.0, 0.0]
+        if rest_xyz is None and is_dynamic_p_stat(p_stat) and "resting" not in obj:
+            continue
+        xyz = rest_xyz or obj.get("xyz") or obj.get("pos") or [0.0, 0.0, 0.0]
         size = obj.get("size") or [0.4, 0.4, 0.4]
         objs.append(
             EpisodeObject(
