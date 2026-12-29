@@ -637,7 +637,7 @@ def episode_from_scene_graph(
         rest_xyz = obj.get("rest_xyz")
         # Sleep consumes the latest rest pose. Exclude only a track that is
         # still moving at the end and never came to rest.
-        if obj.get("resting") is False and rest_xyz is None:
+        if obj.get("resting") is False:
             continue
         if rest_xyz is None and is_dynamic_p_stat(p_stat) and "resting" not in obj:
             continue

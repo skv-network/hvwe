@@ -12,6 +12,7 @@ All notable changes to HVWE are documented in this file.
 - Frame-consistent `p_stat`: motion is scored only inside the current alignment epoch, `rescale()` re-expresses track history, and objects that settle back to static leave `dynamic_tracks`.
 - `p_stat` is a read-only IMM-lite posterior of the static vs constant-velocity models on filtered innovations. Tracking history stays the raw `be90161` path so world-state scoring cannot change the object set. Sleep results expose `sigma_v_reason`, including `insufficient_forecast_pairs`.
 - World state keeps rest segments and within-session `MOVED` events. Sleep stores the latest rest pose and excludes only tracks that are still moving at the end. Structural integration no longer masks points by `p_stat`. A portal narrower than 0.60 m is not a passage.
+- Static association uses a Mahalanobis covariance gate. A tracker hint cannot bypass it. A distant detection starts a new track. A within-session `MOVED` event requires the old pose to be in view and empty, then a persistent new rest pose. Extent updates reject size outliers.
 
 ### Changed
 

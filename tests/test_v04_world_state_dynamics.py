@@ -261,9 +261,11 @@ def test_frame_jump_does_not_mark_static_object_dynamic():
     home = np.array([0.8, 0.7, 1.6], dtype=np.float64)
     for i in range(10):
         _step_static_then(eyes, home, i * 0.2, R, T, cam_h)
-    jumped = home + np.array([4.5, 0.0, -3.2])
+    # A frame jump moves the camera and the detection together. The object
+    # itself stays at the same world pose.
+    shift = np.array([4.5, -3.2], dtype=np.float64)
     for i in range(10, 18):
-        _step_static_then(eyes, home, i * 0.2, R, T, cam_h, jump=jumped)
+        _step_static_then(eyes, home, i * 0.2, R, T + shift, cam_h)
     confirmed = eyes.confirmed_objects()
     assert confirmed, "static cabinet should stay confirmed across the frame jump"
     cab = confirmed[0]
@@ -489,9 +491,9 @@ def test_posterior_recovers_after_a_jump_when_static_model_fits():
     home = np.array([0.8, 0.7, 1.6], dtype=np.float64)
     for i in range(8):
         _step_static_then(eyes, home, i * 0.2, R, T, cam_h)
-    jumped = home + np.array([1.6, 0.0, -1.1])
+    shift = np.array([1.6, -1.1], dtype=np.float64)
     for i in range(8, 20):
-        _step_static_then(eyes, home, i * 0.2, R, T, cam_h, jump=jumped)
+        _step_static_then(eyes, home, i * 0.2, R, T + shift, cam_h)
     cab = eyes.confirmed_objects()[0]
     assert float(cab["p_stat"]) > 0.5
     assert cab["resting"] is True
@@ -517,6 +519,68 @@ def test_room_partition_ignores_p_stat():
         np.asarray(sg_off["camera_trajectory"]),
     )
     assert [r.area_m2 for r in rooms_on.rooms] == [r.area_m2 for r in rooms_off.rooms]
+
+
+def test_unrelated_detection_1_8m_away_spawns_track_and_no_moved():
+    eyes = UnifiedEyes(config=UnifiedEyesConfig(fps=5.0, confirm_frames=3, confirm_prob=0.60, min_det_conf=0.20))
+    R = _rot2(0.0)
+    T = np.array([1.4, 1.2], dtype=np.float64)
+    cam_h = 1.45
+    home = np.array([0.8, 0.75, 2.0], dtype=np.float64)
+    other = home + np.array([1.8, 0.0, 0.0])
+    for i in range(8):
+        _step_static_then(eyes, home, i * 0.2, R, T, cam_h)
+    home_id = eyes.confirmed_objects()[0]["obj_id"]
+    for i in range(8, 14):
+        dets = []
+        for pos, hint in ((home, 21), (other, 99)):
+            dets.append(
+                Detection3D(
+                    label="cabinet",
+                    center_cam=_world_to_cam(pos.reshape(1, 3), R, T, cam_h)[0],
+                    half_extents=np.array([0.30, 0.40, 0.25]),
+                    confidence=0.93,
+                    track_hint=hint,
+                    uncertainty_m=0.08,
+                )
+            )
+        eyes.step(FramePacket(timestamp=i * 0.2, detections=dets, camera_pose_world=(R, np.array([T[0], T[1], cam_h]))))
+    ids = sorted(eyes.tracks)
+    assert home_id in eyes.tracks
+    assert len(ids) >= 2
+    home_tr = eyes.tracks[home_id]
+    assert float(np.linalg.norm(home_tr.kf.pos - home)) < 0.25
+    assert home_tr.recorded_moved == []
+
+
+def test_real_move_requires_absence_and_persistence():
+    eyes = UnifiedEyes(config=UnifiedEyesConfig(fps=5.0, confirm_frames=3, confirm_prob=0.60, min_det_conf=0.20))
+    R = _rot2(0.0)
+    T = np.array([1.4, 1.2], dtype=np.float64)
+    cam_h = 1.45
+    home = np.array([0.7, 0.85, 2.2], dtype=np.float64)
+    for i in range(8):
+        _drive(eyes, home, i * 0.2, R, T, cam_h)
+    for i in range(8, 14):
+        _drive(eyes, home + np.array([0.12 * (i - 7), 0.0, 0.0]), i * 0.2, R, T, cam_h)
+    rest = home + np.array([0.72, 0.0, 0.0])
+    for i in range(14, 26):
+        _drive(eyes, rest, i * 0.2, R, T, cam_h)
+    moved = [ev for tr in eyes.tracks.values() for ev in tr.recorded_moved]
+    assert moved, "absence at the old pose plus a persistent new pose must emit MOVED"
+
+
+def test_object_ids_are_deterministic():
+    def run():
+        eyes = UnifiedEyes(config=UnifiedEyesConfig(fps=5.0, confirm_frames=3, confirm_prob=0.60, min_det_conf=0.20))
+        R = _rot2(0.0)
+        T = np.array([1.4, 1.2], dtype=np.float64)
+        cam_h = 1.45
+        home = np.array([0.9, 0.75, 2.1], dtype=np.float64)
+        for i in range(8):
+            _step_static_then(eyes, home, i * 0.2, R, T, cam_h)
+        return [(o["obj_id"], o["label"]) for o in eyes.confirmed_objects()]
+    assert run() == run()
 
 
 def test_raw_detection_spike_does_not_flip_static_track():

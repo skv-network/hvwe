@@ -71,6 +71,9 @@ class UnifiedEyesConfig:
     ghost_sigma_max: float = 3.0
     assoc_dist_m: float = 1.20
     assoc_iou_3d: float = 0.15
+    assoc_maha_k: float = 3.0
+    move_confirm_frames: int = 3
+    size_outlier_ratio: float = 2.2
     plausibility_min: float = 0.20
     max_depth_m: float = 40.0
     cam_height_m: float = 1.50
@@ -208,6 +211,13 @@ class WorldObjectTrack:
     imm_prev_pos: Optional[np.ndarray] = None
     imm_vel: Optional[np.ndarray] = None
     filt_history: List[Tuple[float, np.ndarray]] = field(default_factory=list)
+    extent_hist: Deque[float] = field(default_factory=lambda: deque(maxlen=15))
+    absence_hits: int = 0
+    pending_move_from: Optional[np.ndarray] = None
+    pending_move_t: float = -1.0
+    absence_start_t: float = -1.0
+    t_confirmed: float = -1.0
+    recorded_moved: List[Dict[str, Any]] = field(default_factory=list)
 
     @property
     def label(self) -> str:
@@ -601,12 +611,20 @@ class UnifiedEyes:
             dup = False
             for ex in kept:
                 rad = max(float(np.max(item["half_extents"])), float(np.max(ex["half_extents"])), 0.35)
-                if is_same_3d_object(
-                    item["pos_w"], item["size_xyz"],
-                    ex["pos_w"], ex["size_xyz"],
-                    dist_thresh=min(self.cfg.assoc_dist_m, 0.85 * rad + 0.20),
-                    iou_thresh=self.cfg.assoc_iou_3d,
-                ):
+                same_label = item["label"] == ex["label"]
+                if same_label:
+                    same = is_same_3d_object(
+                        item["pos_w"], item["size_xyz"],
+                        ex["pos_w"], ex["size_xyz"],
+                        dist_thresh=min(self.cfg.assoc_dist_m, 0.85 * rad + 0.20),
+                        iou_thresh=self.cfg.assoc_iou_3d,
+                    )
+                else:
+                    # Different labels may sit beside each other. Merge only on strong overlap.
+                    same = aabb_iou_3d(
+                        item["pos_w"], item["size_xyz"], ex["pos_w"], ex["size_xyz"]
+                    ) >= 0.45
+                if same:
                     dup = True
                     self.stats["intra_frame_dedup"] += 1
                     break
@@ -659,20 +677,28 @@ class UnifiedEyes:
             for di, det in enumerate(dets):
                 d3 = float(np.linalg.norm(det["pos_w"] - pred_pos))
                 iou = aabb_iou_3d(pred_pos, tr_size, det["pos_w"], det["size_xyz"])
-                gate = max(
-                    self.cfg.assoc_dist_m,
-                    tr_rad + float(np.max(det["half_extents"])) + 0.35,
-                    2.5 * math.hypot(tr.kf.pos_sigma, det["sigma"]),
-                )
-                # For moving confirmed objects, allow association up to their physical motion envelope
-                if tr.confirmed and not tr.is_static:
-                    ph = phys_max(tr_label)
-                    vmax = ph[0] if ph is not None else 10.0
-                    gate = max(gate, min(6.0, vmax * dt_since_seen + 0.6))
-                # Also allow matching by track_hint for glitch inspection on confirmed tracks
+                sig = max(0.05, math.hypot(tr.kf.pos_sigma, det["sigma"], self._cam_jitter_m))
                 hint_match = (det["track_hint"] is not None and det["track_hint"] in tr.track_hints)
-                if d3 > gate and iou < self.cfg.assoc_iou_3d and not (tr.confirmed and hint_match):
-                    continue
+                if tr.confirmed and tr.is_static:
+                    # Static tracks accept only a covariance gate. Size and tracker
+                    # hints must not pull the track onto a detection metres away.
+                    gate = float(self.cfg.assoc_maha_k) * sig
+                    if d3 > gate:
+                        self.stats["glitches_rejected"] += 1
+                        continue
+                else:
+                    gate = max(
+                        self.cfg.assoc_dist_m,
+                        tr_rad + float(np.max(det["half_extents"])) + 0.35,
+                        2.5 * sig,
+                    )
+                    if tr.confirmed and not tr.is_static:
+                        ph = phys_max(tr_label)
+                        vmax = ph[0] if ph is not None else 10.0
+                        gate = max(gate, min(6.0, vmax * dt_since_seen + 0.6))
+                    # A repeated tracker hint may break a tie, never skip the gate.
+                    if d3 > gate and iou < self.cfg.assoc_iou_3d:
+                        continue
                 same_label = (det["label"] == tr_label)
                 # Cost: 3D distance normalized by uncertainty, with small preference for
                 # confirmed tracks, matching labels, and matching tracker hints.
@@ -816,9 +842,18 @@ class UnifiedEyes:
         tr.pos_history.append((t, det["pos_w"].copy()))
         self._note_filtered_pose(tr, t, eff_sigma)
 
-        # Robust EMA for 3D half-extents & metadata
-        alpha_sz = 0.25 if tr.confirmed else 0.40
-        tr.half_extents = (1.0 - alpha_sz) * tr.half_extents + alpha_sz * det["half_extents"]
+        # Robust extent: reject a detection whose size jumps far past the recent median.
+        det_ext = float(np.max(det["half_extents"]))
+        if tr.extent_hist:
+            med_ext = float(np.median(np.asarray(tr.extent_hist, dtype=np.float64)))
+            if det_ext <= float(self.cfg.size_outlier_ratio) * max(med_ext, 1e-3):
+                tr.extent_hist.append(det_ext)
+                alpha_sz = 0.25 if tr.confirmed else 0.40
+                tr.half_extents = (1.0 - alpha_sz) * tr.half_extents + alpha_sz * det["half_extents"]
+        else:
+            tr.extent_hist.append(det_ext)
+            alpha_sz = 0.25 if tr.confirmed else 0.40
+            tr.half_extents = (1.0 - alpha_sz) * tr.half_extents + alpha_sz * det["half_extents"]
         tr.confidence_ema = 0.7 * tr.confidence_ema + 0.3 * det["confidence"]
         tr.plausibility_ema = 0.7 * tr.plausibility_ema + 0.3 * det["plausibility"]
         if det["essence_vector"] is not None:
@@ -873,6 +908,7 @@ class UnifiedEyes:
             tr_plaus = metric_plausibility(tr.label, 2.0 * tr.half_extents)
             if med_res <= res_cap and tr_plaus["plausible"] and float(tr_plaus["score"]) >= self.cfg.plausibility_min:
                 tr.confirmed = True
+                tr.t_confirmed = float(t)
                 self.stats["confirmed_promoted"] += 1
 
     def _create_tentative(self, det: Dict[str, Any], t: float) -> WorldObjectTrack:
@@ -907,8 +943,10 @@ class UnifiedEyes:
         )
         tr.pos_history.append((t, det["pos_w"].copy()))
         tr.filt_history.append((float(t), tr.kf.pos.copy()))
+        tr.extent_hist.append(float(np.max(tr.half_extents)))
         if self.cfg.confirm_frames <= 1 and tr.confirm_prob >= self.cfg.confirm_prob:
             tr.confirmed = True
+            tr.t_confirmed = float(t)
             self.stats["confirmed_promoted"] += 1
         self.tracks[oid] = tr
         self.stats["tentative_created"] += 1
@@ -1106,6 +1144,8 @@ class UnifiedEyes:
             created_ids.add(self._create_tentative(dets[di], t).obj_id)
         self._handle_unmatched_tracks(set(matched.keys()) | created_ids, t)
         self._deduplicate_tracks()
+        self._note_absence_for_moves(dets, t)
+        self._adopt_confirmed_moves(t)
         self._refresh_dynamic_tracks(t, dt)
 
         # 4. Integrate structural geometry, excluding surface hits on dynamic tracks
@@ -1236,6 +1276,70 @@ class UnifiedEyes:
                 return True
         return not has_context
 
+    def _note_absence_for_moves(self, dets: List[Dict[str, Any]], t: float) -> None:
+        """Arm a MOVED candidate only when the previous rest pose is in view and empty."""
+        for tr in self.tracks.values():
+            if not tr.confirmed or not tr.filt_history:
+                continue
+            pose, resting, _segs, _events = latest_rest_pose(tr.filt_history)
+            anchor = tr.pending_move_from if tr.pending_move_from is not None else pose
+            if anchor is None:
+                continue
+            # Detections are accepted by depth, not by the tighter display frustum.
+            if float(self.world_to_cam(anchor)[2]) <= 0.35:
+                continue
+            occupied = any(
+                float(np.linalg.norm(np.asarray(det["pos_w"]) - anchor)) <= max(0.35, 3.0 * float(det["sigma"]))
+                for det in dets
+            )
+            if occupied:
+                if tr.pending_move_from is None:
+                    tr.absence_hits = 0
+                    tr.absence_start_t = -1.0
+                continue
+            if tr.absence_hits == 0:
+                tr.absence_start_t = float(t)
+            tr.absence_hits += 1
+            if tr.absence_hits >= int(self.cfg.move_confirm_frames):
+                if tr.pending_move_from is None:
+                    tr.pending_move_t = float(tr.t_last_seen)
+                tr.pending_move_from = np.asarray(anchor, dtype=np.float64).reshape(3).copy()
+
+    def _adopt_confirmed_moves(self, t: float) -> None:
+        """Move a static track only after its old pose stayed empty and a new pose persisted."""
+        claimed: Set[int] = set()
+        for tr in list(self.tracks.values()):
+            if tr.pending_move_from is None or not tr.confirmed:
+                continue
+            cands = []
+            for oid, cand in self.tracks.items():
+                if oid == tr.obj_id or oid in claimed or cand.hits < int(self.cfg.move_confirm_frames):
+                    continue
+                if cand.label != tr.label:
+                    continue
+                # The new pose must appear after the old pose went empty.
+                born_after = tr.absence_start_t if tr.absence_start_t >= 0.0 else tr.pending_move_t
+                if cand.t_confirmed >= 0.0 and float(cand.t_confirmed) + 1e-6 < float(born_after):
+                    continue
+                if float(np.linalg.norm(cand.kf.pos - tr.pending_move_from)) < 0.40:
+                    continue
+                cands.append(cand)
+            if len(cands) != 1:
+                continue
+            cand = cands[0]
+            tr.kf.reset_pos(cand.kf.pos, max(0.08, cand.kf.pos_sigma))
+            tr.half_extents = cand.half_extents.copy()
+            tr.t_last_seen = t
+            tr.absence_hits = 0
+            tr.static_lo = min(tr.static_lo, -2.5)
+            tr.static_anchor_pos = None
+            tr.displaced_count += 1
+            self.stats["static_unlatched"] += 1
+            self._note_filtered_pose(tr, t, max(0.08, cand.kf.pos_sigma))
+            claimed.add(cand.obj_id)
+            self.tracks.pop(cand.obj_id, None)
+            self.stats["tracks_deduped"] += 1
+
     def _note_filtered_pose(self, tr: WorldObjectTrack, t: float, sigma_m: float) -> None:
         """Update the motion posterior from the filtered pose, then the rest mode."""
         z = tr.kf.pos.copy()
@@ -1260,6 +1364,17 @@ class UnifiedEyes:
         if resting:
             # Current mode is rest. A finished move is an event, not a dynamic object.
             tr.p_stat = max(float(tr.p_stat), 0.96)
+            if tr.pending_move_from is not None and _pose is not None:
+                shift = float(np.linalg.norm(np.asarray(_pose) - tr.pending_move_from))
+                if shift >= 0.40:
+                    tr.recorded_moved.append({
+                        "kind": "MOVED",
+                        "from_xyz": tr.pending_move_from.copy(),
+                        "to_xyz": np.asarray(_pose, dtype=np.float64).reshape(3),
+                        "shift_m": shift,
+                        "t": float(t),
+                    })
+                tr.pending_move_from = None
 
     def _refresh_dynamic_tracks(self, t: float, dt: float) -> None:
         live: Set[int] = set()
@@ -1349,7 +1464,7 @@ class UnifiedEyes:
                     "shift_m": round(float(ev["shift_m"]), 4),
                     "t": round(float(ev["t"]), 3),
                 }
-                for ev in events
+                for ev in tr.recorded_moved
             ],
         }
 
