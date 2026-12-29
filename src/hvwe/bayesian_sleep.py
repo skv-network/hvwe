@@ -42,6 +42,7 @@ from hvwe.world_state import (
     WorldStateStore,
     fit_sigma_v,
     forecast_nll,
+    forecast_pairs,
     split_held_out_tracks,
 )
 
@@ -674,6 +675,10 @@ class BayesianSleepCalibrator:
             "baseline_err": 0.0, "candidate_err": 0.0, "reason": "no_dynamic_tracks",
         }
         if not tracks:
+            return empty
+        pair_n = sum(len(forecast_pairs(tr.get("samples") or [], horizon_s=horizon_s)) for tr in tracks)
+        if pair_n <= 0:
+            empty["reason"] = "insufficient_forecast_pairs"
             return empty
 
         # Hierarchical keys: global, then per space when enough samples exist.

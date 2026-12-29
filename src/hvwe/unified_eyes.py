@@ -813,7 +813,9 @@ class UnifiedEyes:
         innov = tr.kf.update(det["pos_w"], eff_sigma)
         innov_norm = float(np.linalg.norm(innov))
         tr.residuals.append(innov_norm)
-        tr.pos_history.append((t, det["pos_w"].copy()))
+        # Stationarity uses the filtered pose. Raw detector / ID-switch spikes
+        # must not enter motion evidence.
+        tr.pos_history.append((t, tr.kf.pos.copy()))
 
         # Robust EMA for 3D half-extents & metadata
         alpha_sz = 0.25 if tr.confirmed else 0.40

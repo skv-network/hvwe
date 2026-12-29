@@ -322,3 +322,52 @@ def test_true_motion_still_flips_to_dynamic_and_can_recover():
     assert confirmed
     assert float(confirmed[0]["p_stat"]) > 0.95
     assert eyes.dynamic_tracks == {}
+
+
+def test_raw_detection_spike_does_not_flip_static_track():
+    """A sub-epoch detector / ID-switch spike must not enter p_stat history."""
+    eyes = UnifiedEyes(config=UnifiedEyesConfig(fps=5.0, confirm_frames=3, confirm_prob=0.60, min_det_conf=0.20))
+    R = _rot2(0.0)
+    T = np.array([1.4, 1.2], dtype=np.float64)
+    cam_h = 1.45
+    home = np.array([0.9, 0.75, 2.1], dtype=np.float64)
+    for i in range(12):
+        pos = home.copy()
+        if i == 7:
+            pos = home + np.array([0.55, 0.0, 0.10])  # below the 0.80 m epoch split
+        pc = _world_to_cam(pos.reshape(1, 3), R, T, cam_h)[0]
+        eyes.step(
+            FramePacket(
+                timestamp=i * 0.2,
+                detections=[
+                    Detection3D(
+                        label="bottle",
+                        center_cam=pc,
+                        half_extents=np.array([0.06, 0.09, 0.06]),
+                        confidence=0.90,
+                        track_hint=19,
+                        uncertainty_m=0.08,
+                    )
+                ],
+                camera_pose_world=(R, np.array([T[0], T[1], cam_h])),
+            )
+        )
+    confirmed = eyes.confirmed_objects()
+    assert confirmed
+    assert float(confirmed[0]["p_stat"]) > 0.95
+    assert eyes.dynamic_tracks == {}
+
+
+def test_short_dynamic_track_cannot_form_held_out_forecast_pairs():
+    from hvwe.world_state import forecast_pairs, split_held_out_tracks
+
+    short = {"samples": [{"t": 0.0, "xyz": [0, 0, 0], "vel": [0, 0, 0]}, {"t": 0.2, "xyz": [0.01, 0, 0], "vel": [0, 0, 0]}]}
+    assert forecast_pairs(short["samples"]) == []
+    long = {
+        "samples": [
+            {"t": i * 0.2, "xyz": [0.2 * i, 0.0, 0.0], "vel": [1.0, 0.0, 0.0]}
+            for i in range(12)
+        ]
+    }
+    train, held = split_held_out_tracks([long])
+    assert held and forecast_pairs(held[0]["samples"])
