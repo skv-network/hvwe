@@ -637,11 +637,15 @@ def episode_from_scene_graph(
         rest_xyz = obj.get("rest_xyz")
         # Sleep consumes the latest rest pose. Exclude only a track that is
         # still moving at the end and never came to rest.
-        if obj.get("resting") is False:
+        # Store every fused object at its last held pose. resting=false is not a reason to drop furniture.
+        # A walking agent is not a landmark.
+        label = str(obj.get("label") or obj.get("name") or "object").strip().lower()
+        if label in {"person", "walker"} and obj.get("resting") is False:
             continue
-        if rest_xyz is None and is_dynamic_p_stat(p_stat) and "resting" not in obj:
+        held = obj.get("held_xyz") or rest_xyz or obj.get("xyz") or obj.get("pos")
+        if held is None and is_dynamic_p_stat(p_stat) and "resting" not in obj:
             continue
-        xyz = rest_xyz or obj.get("xyz") or obj.get("pos") or [0.0, 0.0, 0.0]
+        xyz = held or [0.0, 0.0, 0.0]
         size = obj.get("size") or [0.4, 0.4, 0.4]
         objs.append(
             EpisodeObject(
@@ -651,6 +655,7 @@ def episode_from_scene_graph(
                 sigma_m=float(obj.get("sigma_m", obj.get("uncertainty_m", 0.25)) or 0.25),
                 confidence=float(obj.get("confidence", 0.85) or 0.85),
                 obs_count=int(obj.get("hits", obj.get("obs_count", 1)) or 1),
+                visual_emb=None if obj.get("essence_vector") is None else np.asarray(obj.get("essence_vector"), dtype=np.float64),
                 metadata={"p_stat": float(p_stat)},
             )
         )
@@ -2651,9 +2656,10 @@ class DeepSleepConsolidator:
         ts = float(episode.timestamp)
         prior_episodes = self._count_prior_episodes(space_id)
 
+        # Cross-session matching uses the full fused object list at each object's last held pose.
         static_objs = [
-            obj for obj in filter_static_objects(episode.objects)
-            if not is_dynamic_p_stat(object_p_stat(obj))
+            obj for obj in episode.objects
+            if str(obj.label).strip().lower() not in {"person", "walker"}
         ]
         if getattr(episode, "dynamic_tracks", None):
             self.world_state.save_tracks(episode.episode_id, space_id, episode.dynamic_tracks)
@@ -2806,16 +2812,26 @@ class DeepSleepConsolidator:
 
             for lbl, l_list in rem_lms_by_lbl.items():
                 o_list = rem_objs_by_lbl.get(lbl, [])
-                if len(l_list) == 1 and len(o_list) == 1:
-                    li = l_list[0]
-                    oi = o_list[0]
-                    lm = existing[li]
-                    obj = ep.objects[oi]
-                    # If both have embeddings, they already failed the 0.75 threshold above.
-                    if lm.visual_emb is not None and obj.visual_emb is not None:
-                        continue
-                    dist = float(np.linalg.norm(obj.xyz - lm.xyz))
-                    if cfg.moved_min_dist_m <= dist <= cfg.moved_max_geom_dist_m and self._is_position_observed(lm.xyz, ep):
+                if l_list and o_list:
+                    cost = np.full((len(l_list), len(o_list)), 1e6, dtype=np.float64)
+                    for ii, li in enumerate(l_list):
+                        for jj, oi in enumerate(o_list):
+                            dist = float(np.linalg.norm(ep.objects[oi].xyz - existing[li].xyz))
+                            appear = 0.0
+                            if existing[li].visual_emb is not None and ep.objects[oi].visual_emb is not None:
+                                appear = 1.0 - _cosine_sim(existing[li].visual_emb, ep.objects[oi].visual_emb)
+                            cost[ii, jj] = dist + appear
+                    from .world_state import hungarian
+                    for ii, jj in hungarian(cost):
+                        li = l_list[ii]
+                        oi = o_list[jj]
+                        lm = existing[li]
+                        obj = ep.objects[oi]
+                        dist = float(np.linalg.norm(obj.xyz - lm.xyz))
+                        if not (cfg.moved_min_dist_m <= dist <= cfg.moved_max_geom_dist_m and self._is_position_observed(lm.xyz, ep)):
+                            continue
+                        if li in moved_lms or oi in moved_objs:
+                            continue
                         moved_lms.add(li)
                         moved_objs.add(oi)
                         old_xyz = lm.xyz.copy()

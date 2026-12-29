@@ -42,6 +42,7 @@ mcp = [
 
 [project.scripts]
 hvwe-mcp = "hvwe.mcp_server:main"
+hvwe = "hvwe.cli:main"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

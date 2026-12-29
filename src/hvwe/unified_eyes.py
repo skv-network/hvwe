@@ -44,6 +44,19 @@ from .world_state import (
 )
 
 
+_FURNITURE_GROUPS = (
+    {"table", "desk", "coffee table", "dining table", "side table"},
+    {"plant", "potted plant", "houseplant"},
+    {"sofa", "couch"},
+    {"cup", "mug"},
+)
+
+
+def _same_furniture_group(a: str, b: str) -> bool:
+    na, nb = normalize_class_label(a), normalize_class_label(b)
+    return any(na in g and nb in g for g in _FURNITURE_GROUPS)
+
+
 def _sigmoid(x: float) -> float:
     x = float(np.clip(x, -30.0, 30.0))
     return 1.0 / (1.0 + math.exp(-x))
@@ -78,7 +91,8 @@ class UnifiedEyesConfig:
     size_outlier_ratio: float = 2.2
     fuse_maha_k: float = 3.0
     use_dino_tiebreak: bool = False
-    extent_percentile: float = 50.0
+    extent_percentile: float = 75.0
+    fuse_iou: float = 0.15
     plausibility_min: float = 0.20
     max_depth_m: float = 40.0
     cam_height_m: float = 1.50
@@ -1037,20 +1051,25 @@ class UnifiedEyes:
             merged = False
             c_pos, c_sig = robust_pose(cand.obs_xyz or [cand.kf.pos])
             for keep in kept:
-                if keep.label != cand.label:
+                if normalize_class_label(keep.label) != normalize_class_label(cand.label) and not _same_furniture_group(keep.label, cand.label):
                     continue
                 if keep.seen_frames & cand.seen_frames:
                     continue
                 k_pos, k_sig = robust_pose(keep.obs_xyz or [keep.kf.pos])
                 dist = float(np.linalg.norm(k_pos - c_pos))
                 sig = max(0.05, math.hypot(k_sig, c_sig))
-                close = dist <= float(self.cfg.fuse_maha_k) * sig
-                if self.cfg.use_dino_tiebreak and keep.essence_vector is not None and cand.essence_vector is not None:
+                iou = aabb_iou_3d(
+                    k_pos, 2.0 * keep.half_extents, c_pos, 2.0 * cand.half_extents
+                )
+                close = dist <= float(self.cfg.fuse_maha_k) * sig or iou >= float(self.cfg.fuse_iou)
+                if keep.essence_vector is not None and cand.essence_vector is not None:
                     a = np.asarray(keep.essence_vector, dtype=np.float64).reshape(-1)
                     b = np.asarray(cand.essence_vector, dtype=np.float64).reshape(-1)
                     if a.shape == b.shape:
                         denom = float(np.linalg.norm(a) * np.linalg.norm(b))
-                        close = close and denom > 1e-9 and float(np.dot(a, b) / denom) >= 0.75
+                        # Appearance is a tie-breaker: refuse only a clear mismatch.
+                        if denom > 1e-9 and float(np.dot(a, b) / denom) < 0.45:
+                            close = False
                 if not close:
                     continue
                 if cand.track_hints - keep.track_hints:
@@ -1404,7 +1423,8 @@ class UnifiedEyes:
             tr = self.tracks[oid]
             if not tr.confirmed:
                 continue
-            if not self._confirmed_track_supported(tr.kf.pos):
+            support_pos, _sig = robust_pose(tr.obs_xyz or [tr.kf.pos])
+            if not self._confirmed_track_supported(support_pos):
                 pruned += 1
                 continue
             out.append(self._serialize_track(tr))
@@ -1462,9 +1482,12 @@ class UnifiedEyes:
             "t_last_seen": round(float(tr.t_last_seen), 3),
             "resting": bool(resting),
             "rest_xyz": None if pose is None else [round(float(x), 4) for x in pose],
+            "held_xyz": [round(float(x), 4) for x in (pose if pose is not None else pos)],
             "rest_segments": len(segs),
             "sigma_m": round(float(sig), 4),
             "moved_events": [] if moved is None else [moved],
+            "extent_flag": bool(float(np.max(size)) > 1.2 and normalize_class_label(tr.label) not in {"sofa", "bed", "dining table", "couch"}),
+            "essence_vector": None if tr.essence_vector is None else [round(float(x), 5) for x in np.asarray(tr.essence_vector, dtype=np.float64).reshape(-1)[:64]],
         }
 
     def _export_motion_tracks(self) -> List[Dict[str, Any]]:

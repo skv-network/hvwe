@@ -1,0 +1,23 @@
+# Ground truth for offline gate checks. Labels are matched by synonym group.
+extent_flag_m: 1.2
+extent_exempt: [sofa, couch, bed, dining table]
+
+visits:
+  sc_k1_to_sc_k2:
+    dumps: [sc_k1, sc_k2]
+    cross_session_moved: [table, potted plant]
+    static: [laptop]
+    within_session_moved: []
+    false_moved_must_be_zero: true
+  kettle_img_0269:
+    dumps: [kettle]
+    within_session_moved:
+      - label: kettle
+        shift_m: 0.6
+        tol_m: 0.25
+    static: [cup]
+  work_w1_to_w2:
+    dumps: [w1, w2]
+    cross_session_moved: [kettle]
+    static: [kettle base]
+    within_session_moved: []

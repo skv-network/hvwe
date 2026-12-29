@@ -22,6 +22,14 @@ def log(*a):
     print(f'[{(time.time() - T0) / 60:5.1f} мин]', *a, flush=True)
 
 
+DUMP_OBSERVATIONS = E('HVWE_DUMP_OBSERVATIONS', '')
+if '--dump-observations' in sys.argv:
+    _di = sys.argv.index('--dump-observations')
+    if _di + 1 >= len(sys.argv):
+        raise SystemExit('usage: --dump-observations PATH')
+    DUMP_OBSERVATIONS = sys.argv[_di + 1]
+OBS_DUMP = []
+
 VIDEO = E('HVWE_VIDEO', '')
 if any(c in VIDEO for c in '*?['):
     _m = sorted(glob.glob(VIDEO, recursive=True))
@@ -952,6 +960,35 @@ try:
                         surface_points_cam=_surf_arr, surface_labels=_surf_lbls if _surf_arr is not None else None,
                         bg_flow=bg, camera_pose_world=_cam_pose_override, is_blur=False,
                     ))
+                    if DUMP_OBSERVATIONS:
+                        _pose_row = {
+                            't': float(t),
+                            'cam_R': np.asarray(unified.cam_R, dtype=np.float64).reshape(-1),
+                            'cam_T': np.asarray(unified.cam_T, dtype=np.float64).reshape(-1),
+                            'cam_h': float(unified.cam_h),
+                            'cam_R3': None if unified.cam_R3 is None else np.asarray(unified.cam_R3, dtype=np.float64).reshape(-1),
+                            'cam_T3': None if unified.cam_T3 is None else np.asarray(unified.cam_T3, dtype=np.float64).reshape(-1),
+                        }
+                        if not dets_3d:
+                            OBS_DUMP.append({**_pose_row, 'label': '', 'conf': 0.0, 'track_id': -2,
+                                             'bbox': np.zeros(4, np.float32), 'center_cam': np.zeros(3, np.float32),
+                                             'xyz': np.zeros(3, np.float32), 'extent': np.zeros(3, np.float32),
+                                             'sigma': 0.0, 'embedding': None})
+                        for _det in dets_3d:
+                            _xyz = unified.cam_to_world(np.asarray(_det.center_cam, dtype=np.float64).reshape(1, 3))[0]
+                            _emb = None if _det.essence_vector is None else np.asarray(_det.essence_vector, dtype=np.float32).reshape(-1)
+                            OBS_DUMP.append({
+                                **_pose_row,
+                                'label': str(_det.label),
+                                'conf': float(_det.confidence),
+                                'track_id': -1 if _det.track_hint is None else int(_det.track_hint),
+                                'bbox': np.asarray(_det.bbox_2d if _det.bbox_2d is not None else [0, 0, 0, 0], dtype=np.float32),
+                                'center_cam': np.asarray(_det.center_cam, dtype=np.float32).reshape(3),
+                                'xyz': np.asarray(_xyz, dtype=np.float32).reshape(3),
+                                'extent': (2.0 * np.asarray(_det.half_extents, dtype=np.float32).reshape(3)),
+                                'sigma': float(_det.uncertainty_m),
+                                'embedding': _emb,
+                            })
                     outp = _u_step['confirmed_pulses']
                 if not CFG['eyes_only']:
                     _th0 = time.perf_counter()
@@ -1191,6 +1228,10 @@ UNIFIED_SG = unified.export_scene_graph(space_id=int(getattr(hemisphere, 'curren
 if not CFG['eyes_only']:
     unified.sync_to_workspace(hemisphere, space_id=UNIFIED_SG['space_id'])
 json.dump(UNIFIED_SG, open(os.path.join(OUT, 'unified_scene_graph.json'), 'w'), ensure_ascii=False, indent=1, default=str)
+if DUMP_OBSERVATIONS:
+    from hvwe.obs_dump import write_observation_dump
+    write_observation_dump(DUMP_OBSERVATIONS, OBS_DUMP)
+    log('observation dump', DUMP_OBSERVATIONS, 'n=', len(OBS_DUMP))
 HEMI_SLEEP = hemisphere.sleep_consolidate(strategist=_strat) if not CFG['eyes_only'] else {}
 HEMI_SUMMARY = {
     'db_path': DB_WORLD,

@@ -483,6 +483,23 @@ def test_track_still_moving_at_end_is_excluded_from_sleep():
     assert all(o.label != "walker" for o in ep.objects)
 
 
+def test_non_resting_furniture_is_stored_at_last_held_pose():
+    sg = {
+        "confirmed_objects": [{
+            "label": "cabinet",
+            "xyz": [1.0, 0.8, 2.0],
+            "held_xyz": [1.0, 0.8, 2.0],
+            "size": [0.6, 1.2, 0.4],
+            "resting": False,
+            "p_stat": 0.2,
+            "hits": 8,
+        }]
+    }
+    ep = episode_from_scene_graph(sg, episode_id="held", timestamp=1.0)
+    assert len(ep.objects) == 1
+    assert ep.objects[0].label == "cabinet"
+
+
 def test_posterior_recovers_after_a_jump_when_static_model_fits():
     eyes = UnifiedEyes(config=UnifiedEyesConfig(fps=5.0, confirm_frames=3, confirm_prob=0.60, min_det_conf=0.20))
     R = _rot2(0.0)

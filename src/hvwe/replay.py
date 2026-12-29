@@ -1,0 +1,86 @@
+"""CPU replay of world-state logic from an observation dump."""
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+import numpy as np
+
+from .deep_sleep import DeepSleepConsolidator, episode_from_scene_graph
+from .obs_dump import read_observation_dump
+from .unified_eyes import Detection3D, FramePacket, UnifiedEyes, UnifiedEyesConfig
+
+
+def replay_dump(path: str, space_id: int = 1) -> Dict[str, Any]:
+    dump = read_observation_dump(path)
+    eyes = UnifiedEyes(config=UnifiedEyesConfig(fps=5.0, confirm_frames=3, confirm_prob=0.60, min_det_conf=0.18))
+    n = int(len(dump["t"]))
+    order = np.argsort(dump["t"], kind="stable")
+    i = 0
+    while i < n:
+        t = float(dump["t"][order[i]])
+        dets: List[Detection3D] = []
+        cam_R = np.asarray(dump["cam_R"][order[i]], dtype=np.float64)
+        cam_T = np.asarray(dump["cam_T"][order[i]], dtype=np.float64)
+        cam_h = float(dump["cam_h"][order[i]])
+        frame_j = int(order[i])
+        use_pose3 = "has_pose3" in dump and int(dump["has_pose3"][frame_j]) == 1
+        while i < n and abs(float(dump["t"][order[i]]) - t) < 1e-6:
+            j = int(order[i])
+            if not str(dump["label"][j]):
+                i += 1
+                continue
+            half = 0.5 * np.asarray(dump["extent"][j], dtype=np.float64).reshape(3)
+            emb = None
+            if dump["embedding"].ndim == 2 and dump["embedding"].shape[1] > 0:
+                emb = np.asarray(dump["embedding"][j], dtype=np.float64)
+            dets.append(
+                Detection3D(
+                    label=str(dump["label"][j]),
+                    center_cam=np.asarray(dump["center_cam"][j], dtype=np.float64),
+                    half_extents=half,
+                    confidence=float(dump["conf"][j]),
+                    track_hint=int(dump["track_id"][j]),
+                    uncertainty_m=float(dump["sigma"][j]),
+                    essence_vector=emb,
+                    bbox_2d=tuple(float(x) for x in np.asarray(dump["bbox"][j]).reshape(-1)[:4]),
+                )
+            )
+            i += 1
+        if use_pose3:
+            pose = (
+                np.asarray(dump["cam_R3"][frame_j], dtype=np.float64).reshape(3, 3),
+                np.asarray(dump["cam_T3"][frame_j], dtype=np.float64).reshape(3),
+            )
+        else:
+            pose_R = cam_R.reshape(2, 2) if cam_R.size == 4 else np.eye(2)
+            pose = (pose_R, np.array([float(cam_T[0]), float(cam_T[1]), cam_h]))
+        eyes.step(FramePacket(timestamp=t, detections=dets, camera_pose_world=pose))
+    graph = eyes.export_scene_graph(space_id=space_id)
+    graph["within_session_moved"] = [
+        {"label": obj.get("label"), "events": obj.get("moved_events") or []}
+        for obj in graph.get("confirmed_objects") or []
+        if obj.get("moved_events")
+    ]
+    return graph
+
+
+def replay_visits(dumps: List[str], out_dir: Optional[str] = None) -> Dict[str, Any]:
+    import sqlite3
+
+    conn = sqlite3.connect(":memory:")
+    sleep = DeepSleepConsolidator(conn)
+    visits = []
+    reports = []
+    for i, path in enumerate(dumps):
+        graph = replay_dump(path, space_id=1)
+        visits.append({"dump": path, "graph": graph})
+        ep = episode_from_scene_graph(graph, episode_id=Path(path).stem, timestamp=float(i + 1), space_id=1)
+        rep = sleep.consolidate_episode(ep)
+        reports.append(rep.to_dict())
+    result = {"visits": visits, "sleep": reports}
+    if out_dir:
+        Path(out_dir).mkdir(parents=True, exist_ok=True)
+        (Path(out_dir) / "replay.json").write_text(json.dumps(result, default=str), encoding="utf-8")
+    return result
