@@ -8,13 +8,14 @@ from typing import Any, Dict, List, Optional
 import numpy as np
 
 from .deep_sleep import DeepSleepConsolidator, episode_from_scene_graph
-from .obs_dump import read_observation_dump
+from .obs_dump import dumped_structure, read_observation_dump, surfaces_by_time
 from .unified_eyes import Detection3D, FramePacket, UnifiedEyes, UnifiedEyesConfig
 
 
 def replay_dump(path: str, space_id: int = 1) -> Dict[str, Any]:
     dump = read_observation_dump(path)
     eyes = UnifiedEyes(config=UnifiedEyesConfig(fps=5.0, confirm_frames=3, confirm_prob=0.60, min_det_conf=0.18))
+    surfaces = surfaces_by_time(dump)
     n = int(len(dump["t"]))
     order = np.argsort(dump["t"], kind="stable")
     i = 0
@@ -56,8 +57,20 @@ def replay_dump(path: str, space_id: int = 1) -> Dict[str, Any]:
         else:
             pose_R = cam_R.reshape(2, 2) if cam_R.size == 4 else np.eye(2)
             pose = (pose_R, np.array([float(cam_T[0]), float(cam_T[1]), cam_h]))
-        eyes.step(FramePacket(timestamp=t, detections=dets, camera_pose_world=pose))
+        surf = surfaces.get(round(float(t), 6))
+        eyes.step(FramePacket(
+            timestamp=t,
+            detections=dets,
+            camera_pose_world=pose,
+            surface_points_cam=None if surf is None else surf["points"],
+            surface_labels=None if surf is None else surf["labels"],
+        ))
     graph = eyes.export_scene_graph(space_id=space_id)
+    saved = dumped_structure(dump)
+    if saved is not None and (saved.get("wall_xz") or saved.get("floor_xz")):
+        structure = dict(graph.get("structure") or {})
+        structure.update(saved)
+        graph["structure"] = structure
     graph["within_session_moved"] = [
         {"label": obj.get("label"), "events": obj.get("moved_events") or []}
         for obj in graph.get("confirmed_objects") or []

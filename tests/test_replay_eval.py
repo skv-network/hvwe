@@ -8,8 +8,11 @@ import numpy as np
 
 from hvwe.cli import main
 from hvwe.eval_gate import evaluate_report, load_truth
-from hvwe.obs_dump import write_observation_dump
+from hvwe.eyes import UNIVERSAL_VOCAB
+from hvwe.obs_dump import read_observation_dump, write_observation_dump
 from hvwe.replay import replay_dump
+from hvwe.unified_eyes import Detection3D, FramePacket, UnifiedEyes, UnifiedEyesConfig
+from hvwe.visual_embed import embed_crop
 
 
 def _row(t, label, track, xyz_cam, extent=(0.3, 0.4, 0.3)):
@@ -61,7 +64,7 @@ def test_eval_reads_ground_truth_and_flags_extent():
         ]}],
     }
     result = evaluate_report(report, truth, "sc_k1_to_sc_k2")
-    assert result["passed"]
+    assert not result["passed"]
     assert "chair" in result["oversized"]
 
 
@@ -73,3 +76,48 @@ def test_cli_replay_and_eval(tmp_path: Path):
     assert main(["replay", "--dump", str(dump), "--out", str(out)]) == 0
     report = json.loads((out / "replay.json").read_text())
     assert report["visits"][0]["graph"]["confirmed_objects"]
+
+
+def test_non_person_dump_rows_have_nonzero_embeddings(tmp_path: Path):
+    crop = np.zeros((24, 24, 3), dtype=np.uint8)
+    crop[4:20, 4:20] = (40, 90, 180)
+    emb = embed_crop(crop, (2, 2, 22, 22))
+    assert float(np.linalg.norm(emb)) > 0.5
+    rows = []
+    for i in range(4):
+        row = _row(i * 0.2, "kettle", 3, [0.1, -0.4, 1.5], extent=(0.16, 0.2, 0.16))
+        row["embedding"] = emb
+        rows.append(row)
+    path = tmp_path / "emb.npz"
+    write_observation_dump(str(path), rows, structure={"wall_xz": [[0.0, 1.0]], "floor_xz": [[0.2, 0.4]], "wall_segments": [], "floor_polygons": []})
+    dump = read_observation_dump(str(path))
+    assert dump["embedding"].shape[1] > 0
+    assert np.all(np.linalg.norm(dump["embedding"], axis=1) > 0.5)
+    assert len(dump["wall_xz"]) == 1
+    assert "kettle base" in UNIVERSAL_VOCAB
+
+
+def test_carry_gap_emits_within_session_moved():
+    eyes = UnifiedEyes(config=UnifiedEyesConfig(fps=5.0, confirm_frames=3, confirm_prob=0.60, min_det_conf=0.20))
+    R = np.eye(2)
+    T = np.array([0.0, 0.0, 1.5])
+    home = np.array([0.4, -0.3, 1.8])
+    moved = home + np.array([0.60, 0.0, 0.0])
+    emb = np.ones(8, dtype=np.float64)
+    for i in range(8):
+        eyes.step(FramePacket(
+            timestamp=i * 0.2,
+            detections=[Detection3D("kettle", home, np.array([0.08, 0.10, 0.08]), 0.95, track_hint=1, uncertainty_m=0.05, essence_vector=emb)],
+            camera_pose_world=(R, T),
+        ))
+    for i in range(8, 12):
+        eyes.step(FramePacket(timestamp=i * 0.2, detections=[], camera_pose_world=(R, T)))
+    for i in range(12, 22):
+        eyes.step(FramePacket(
+            timestamp=i * 0.2,
+            detections=[Detection3D("kettle", moved, np.array([0.08, 0.10, 0.08]), 0.95, track_hint=2, uncertainty_m=0.05, essence_vector=emb)],
+            camera_pose_world=(R, T),
+        ))
+    events = [ev for obj in eyes.confirmed_objects() for ev in obj.get("moved_events") or []]
+    assert len(events) == 1
+    assert 0.35 <= float(events[0]["shift_m"]) <= 0.90

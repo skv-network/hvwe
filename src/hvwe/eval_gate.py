@@ -3,15 +3,14 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from typing import Any, Dict, List
-
-import numpy as np
+from typing import Any, Dict, List, Tuple
 
 _GROUPS = {
     "table": {"table", "desk", "coffee table", "dining table", "side table"},
     "potted plant": {"plant", "potted plant", "houseplant", "flower"},
     "cup": {"cup", "mug"},
     "kettle": {"kettle"},
+    "kettle base": {"kettle base"},
 }
 
 
@@ -102,20 +101,33 @@ def _scalar(v: str) -> Any:
         return v
 
 
+def _events(report: Dict[str, Any]) -> Tuple[List[Dict[str, Any]], List[str], List[str]]:
+    within: List[Dict[str, Any]] = []
+    seen = []
+    oversized = []
+    for visit in report.get("visits") or []:
+        graph = visit.get("graph") or visit
+        for obj in graph.get("confirmed_objects") or []:
+            seen.append(_group(obj.get("label")))
+            for ev in obj.get("moved_events") or []:
+                within.append({"label": _group(obj.get("label")), "shift_m": float(ev.get("shift_m", 0.0))})
+            size = obj.get("size") or [0, 0, 0]
+            obj["_size"] = size
+    return within, seen, oversized
+
+
 def evaluate_report(report: Dict[str, Any], truth: Dict[str, Any], visit_key: str) -> Dict[str, Any]:
     spec = truth["visits"][visit_key]
-    visits = report.get("visits") or []
-    within = []
+    within, seen, _ = _events(report)
     oversized = []
     exempt = {str(x).lower() for x in truth.get("extent_exempt") or []}
     limit = float(truth.get("extent_flag_m", 1.2))
-    for visit in visits:
+    for visit in report.get("visits") or []:
         graph = visit.get("graph") or visit
         for obj in graph.get("confirmed_objects") or []:
-            if obj.get("moved_events"):
-                within.append(_group(obj.get("label")))
             size = obj.get("size") or [0, 0, 0]
-            if max(float(x) for x in size) > limit and str(obj.get("label", "")).lower() not in exempt:
+            label = str(obj.get("label", "")).lower()
+            if max(float(x) for x in size) > limit and label not in exempt and _group(label) not in exempt:
                 oversized.append(obj.get("label"))
     cross = []
     for rep in report.get("sleep") or []:
@@ -124,21 +136,46 @@ def evaluate_report(report: Dict[str, Any], truth: Dict[str, Any], visit_key: st
                 cross.append(_group(anom.get("label")))
     expected_cross = [_group(x) for x in spec.get("cross_session_moved") or []]
     expected_within = spec.get("within_session_moved") or []
+    optional = {_group(x) for x in spec.get("optional_unseen") or []}
     failures: List[str] = []
-    if spec.get("false_moved_must_be_zero") and within:
-        failures.append(f"within-session MOVED {within}")
-    if expected_cross and sorted(cross) != sorted(expected_cross):
+
+    if sorted(cross) != sorted(expected_cross):
         failures.append(f"cross-session MOVED {cross} != {expected_cross}")
-    if expected_within:
-        want = _group(expected_within[0]["label"])
-        if within.count(want) != 1:
-            failures.append(f"expected one within-session MOVED for {want}, got {within}")
+
+    allowed_within = {_group(item["label"] if isinstance(item, dict) else item) for item in expected_within}
+    unexpected = [ev["label"] for ev in within if ev["label"] not in allowed_within]
+    if unexpected:
+        failures.append(f"within-session false MOVED {unexpected}")
+
+    for item in expected_within:
+        want = _group(item["label"] if isinstance(item, dict) else item)
+        hits = [ev for ev in within if ev["label"] == want]
+        if len(hits) != 1:
+            failures.append(f"expected one within-session MOVED for {want}, got {len(hits)}")
+            continue
+        if isinstance(item, dict):
+            lo = float(item.get("shift_min_m", float(item.get("shift_m", 0.0)) - float(item.get("tol_m", 0.25))))
+            hi = float(item.get("shift_max_m", float(item.get("shift_m", 0.0)) + float(item.get("tol_m", 0.25))))
+            if not (lo <= hits[0]["shift_m"] <= hi):
+                failures.append(f"{want} shift {hits[0]['shift_m']} outside {lo}-{hi}")
+
+    moved_labels = set(cross) | {ev["label"] for ev in within}
+    for label in spec.get("static") or []:
+        g = _group(label)
+        if g in optional and g not in seen:
+            continue
+        if g in moved_labels:
+            failures.append(f"static object moved: {g}")
+
+    if oversized:
+        failures.append(f"oversized {oversized}")
+
     return {
         "visit": visit_key,
-        "within_session_moved": within,
+        "within_session_moved": [ev["label"] for ev in within],
         "cross_session_moved": cross,
         "oversized": oversized,
-        "false_moved": len(within) if spec.get("false_moved_must_be_zero") else 0,
+        "false_moved": len(unexpected),
         "passed": not failures,
         "failures": failures,
     }
@@ -146,9 +183,8 @@ def evaluate_report(report: Dict[str, Any], truth: Dict[str, Any], visit_key: st
 
 def evaluate_file(report_path: str, truth_path: str, visit_key: str) -> Dict[str, Any]:
     report = json.loads(Path(report_path).read_text(encoding="utf-8"))
-    truth_text = Path(truth_path).read_text(encoding="utf-8")
     if truth_path.endswith(".json"):
-        truth = json.loads(truth_text)
+        truth = json.loads(Path(truth_path).read_text(encoding="utf-8"))
     else:
         truth = load_truth(truth_path)
     return evaluate_report(report, truth, visit_key)

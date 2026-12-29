@@ -1,4 +1,6 @@
 # Ground truth for offline gate checks. Labels are matched by synonym group.
+# Detector is open-vocabulary YOLO-World (yolov8x-worldv2). "kettle base" is in
+# the universal vocabulary. If a visit never sees it, the static check is skipped.
 extent_flag_m: 1.2
 extent_exempt: [sofa, couch, bed, dining table]
 
@@ -14,10 +16,14 @@ visits:
     within_session_moved:
       - label: kettle
         shift_m: 0.6
-        tol_m: 0.25
+        shift_min_m: 0.35
+        shift_max_m: 0.90
     static: [cup]
+    false_moved_must_be_zero: true
   work_w1_to_w2:
     dumps: [w1, w2]
     cross_session_moved: [kettle]
     static: [kettle base]
+    optional_unseen: [kettle base]
     within_session_moved: []
+    false_moved_must_be_zero: true

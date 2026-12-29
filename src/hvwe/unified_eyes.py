@@ -52,6 +52,24 @@ _FURNITURE_GROUPS = (
 )
 
 
+def _same_carry_class(a: Any, b: Any) -> bool:
+    na, nb = normalize_class_label(str(a or "")), normalize_class_label(str(b or ""))
+    return bool(na) and na == nb
+
+
+def _appearance_ok(a: Any, b: Any, thresh: float) -> bool:
+    if a is None or b is None:
+        return True
+    va = np.asarray(a, dtype=np.float64).reshape(-1)
+    vb = np.asarray(b, dtype=np.float64).reshape(-1)
+    if va.size == 0 or vb.size == 0 or va.shape != vb.shape:
+        return True
+    denom = float(np.linalg.norm(va) * np.linalg.norm(vb))
+    if denom < 1e-9:
+        return True
+    return float(np.dot(va, vb) / denom) >= float(thresh)
+
+
 def _same_furniture_group(a: str, b: str) -> bool:
     na, nb = normalize_class_label(a), normalize_class_label(b)
     return any(na in g and nb in g for g in _FURNITURE_GROUPS)
@@ -93,6 +111,10 @@ class UnifiedEyesConfig:
     use_dino_tiebreak: bool = False
     extent_percentile: float = 75.0
     fuse_iou: float = 0.15
+    carry_gap_s: float = 8.0
+    carry_min_m: float = 0.30
+    carry_max_m: float = 3.5
+    carry_appear_cos: float = 0.55
     plausibility_min: float = 0.20
     max_depth_m: float = 40.0
     cam_height_m: float = 1.50
@@ -1428,8 +1450,62 @@ class UnifiedEyes:
                 pruned += 1
                 continue
             out.append(self._serialize_track(tr))
+        self._attach_carry_moves(out)
         self.stats["pruned_unsupported"] = int(pruned)
         return out
+
+    def _attach_carry_moves(self, objects: List[Dict[str, Any]]) -> None:
+        """MOVED across a track break: class C leaves an emptied place and reappears after a gap."""
+        pool = list(objects) + [o for o in self.retired_objects if o.get("label")]
+        used = set()
+        for later in objects:
+            if later.get("moved_events"):
+                continue
+            best = None
+            for earlier in pool:
+                if earlier is later or id(earlier) in used:
+                    continue
+                if not _same_carry_class(earlier.get("label"), later.get("label")):
+                    continue
+                if float(earlier.get("t_last_seen", 0.0)) >= float(later.get("t_born", 0.0)) - 1e-6:
+                    continue
+                gap = float(later.get("t_born", 0.0)) - float(earlier.get("t_last_seen", 0.0))
+                if gap < 0.0 or gap > float(self.cfg.carry_gap_s):
+                    continue
+                a = np.asarray(earlier.get("xyz") or earlier.get("held_xyz"), dtype=np.float64)
+                b = np.asarray(later.get("xyz") or later.get("held_xyz"), dtype=np.float64)
+                shift = float(np.linalg.norm(b - a))
+                gate = max(float(self.cfg.carry_min_m), 3.0 * max(float(earlier.get("sigma_m", 0.08)), float(later.get("sigma_m", 0.08))))
+                if shift < gate or shift > float(self.cfg.carry_max_m):
+                    continue
+                if not _appearance_ok(earlier.get("essence_vector"), later.get("essence_vector"), self.cfg.carry_appear_cos):
+                    continue
+                occupied = False
+                for other in objects:
+                    if other is later or other is earlier:
+                        continue
+                    if not _same_carry_class(other.get("label"), earlier.get("label")):
+                        continue
+                    op = np.asarray(other.get("xyz") or other.get("held_xyz"), dtype=np.float64)
+                    if float(np.linalg.norm(op - a)) <= gate:
+                        occupied = True
+                        break
+                if occupied:
+                    continue
+                if best is None or shift < best[0]:
+                    best = (shift, earlier, a, b)
+            if best is None:
+                continue
+            shift, earlier, a, b = best
+            used.add(id(earlier))
+            later["moved_events"] = [{
+                "kind": "MOVED",
+                "from_xyz": [round(float(x), 4) for x in a],
+                "to_xyz": [round(float(x), 4) for x in b],
+                "shift_m": round(float(shift), 4),
+                "t": round(float(later.get("t_born", 0.0)), 3),
+                "carry": True,
+            }]
 
     def _track_moved_event(self, tr: WorldObjectTrack, sigma_m: float) -> Optional[Dict[str, Any]]:
         """One continuous 2D track moved only if a later pose held and the old place is empty."""
@@ -1487,7 +1563,7 @@ class UnifiedEyes:
             "sigma_m": round(float(sig), 4),
             "moved_events": [] if moved is None else [moved],
             "extent_flag": bool(float(np.max(size)) > 1.2 and normalize_class_label(tr.label) not in {"sofa", "bed", "dining table", "couch"}),
-            "essence_vector": None if tr.essence_vector is None else [round(float(x), 5) for x in np.asarray(tr.essence_vector, dtype=np.float64).reshape(-1)[:64]],
+            "essence_vector": None if tr.essence_vector is None else [round(float(x), 5) for x in np.asarray(tr.essence_vector, dtype=np.float64).reshape(-1)],
         }
 
     def _export_motion_tracks(self) -> List[Dict[str, Any]]:

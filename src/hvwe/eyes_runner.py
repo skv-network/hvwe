@@ -29,6 +29,9 @@ if '--dump-observations' in sys.argv:
         raise SystemExit('usage: --dump-observations PATH')
     DUMP_OBSERVATIONS = sys.argv[_di + 1]
 OBS_DUMP = []
+SURF_DUMP = []
+if DUMP_OBSERVATIONS:
+    from hvwe.visual_embed import embed_crop
 
 VIDEO = E('HVWE_VIDEO', '')
 if any(c in VIDEO for c in '*?['):
@@ -924,9 +927,11 @@ try:
                             if all(math.hypot(wd[0] - d[0], wd[1] - d[1]) > 1.0 for d in stab.exit_zones):
                                 stab.exit_zones.append((float(wd[0]), float(wd[1]), max(0.8, wm)))
                     center_c = np.array([X[0], X[1] + (0.5 * hm if L is not None else 0.0), X[2]], dtype=np.float64)
+                    _emb = embed_crop(frame, (x1, y1, x2, y2)) if DUMP_OBSERVATIONS else None
                     dets_3d.append(Detection3D(
                         label=cl, center_cam=center_c, half_extents=np.array([wm / 2, hm / 2, wm / 2], dtype=np.float64),
                         confidence=float(c), track_hint=int(OBJ_BASE + oid), uncertainty_m=float(sg),
+                        essence_vector=_emb,
                         bbox_2d=(float(x1), float(y1), float(x2), float(y2)),
                     ))
                     pl = _pulse(OBJ_BASE + oid, X, (wm / 2, hm / 2, wm / 2), cl, c)
@@ -961,6 +966,11 @@ try:
                         bg_flow=bg, camera_pose_world=_cam_pose_override, is_blur=False,
                     ))
                     if DUMP_OBSERVATIONS:
+                        SURF_DUMP.append({
+                            't': float(t),
+                            'points': np.zeros((0, 3), np.float32) if _surf_arr is None else np.asarray(_surf_arr, dtype=np.float32),
+                            'labels': list(_surf_lbls),
+                        })
                         _pose_row = {
                             't': float(t),
                             'cam_R': np.asarray(unified.cam_R, dtype=np.float64).reshape(-1),
@@ -1230,7 +1240,7 @@ if not CFG['eyes_only']:
 json.dump(UNIFIED_SG, open(os.path.join(OUT, 'unified_scene_graph.json'), 'w'), ensure_ascii=False, indent=1, default=str)
 if DUMP_OBSERVATIONS:
     from hvwe.obs_dump import write_observation_dump
-    write_observation_dump(DUMP_OBSERVATIONS, OBS_DUMP)
+    write_observation_dump(DUMP_OBSERVATIONS, OBS_DUMP, surfaces=SURF_DUMP, structure=UNIFIED_SG.get('structure') or {})
     log('observation dump', DUMP_OBSERVATIONS, 'n=', len(OBS_DUMP))
 HEMI_SLEEP = hemisphere.sleep_consolidate(strategist=_strat) if not CFG['eyes_only'] else {}
 HEMI_SUMMARY = {
