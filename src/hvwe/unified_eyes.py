@@ -32,6 +32,7 @@ from .ego_motion import SceneStabilizer
 from .staticness import SPRT_UP, StaticnessModel, phys_max, speed_llr
 from .world_map import StructuralMap
 from .world_state import (
+    rest_segments,
     DEFAULT_SIGMA_V,
     DynamicTrack,
     imm_static_update,
@@ -50,6 +51,16 @@ _FURNITURE_GROUPS = (
     {"sofa", "couch"},
     {"cup", "mug"},
 )
+
+
+def _trim_extent_outliers(extents: Sequence[np.ndarray], ratio: float) -> List[np.ndarray]:
+    arr = [np.asarray(e, dtype=np.float64).reshape(3) for e in extents]
+    if len(arr) < 3:
+        return arr
+    longest = np.asarray([float(np.max(e)) for e in arr], dtype=np.float64)
+    med = float(np.median(longest))
+    kept = [e for e, L in zip(arr, longest) if L <= float(ratio) * max(med, 1e-3)]
+    return kept or arr
 
 
 def _same_carry_class(a: Any, b: Any) -> bool:
@@ -109,7 +120,8 @@ class UnifiedEyesConfig:
     size_outlier_ratio: float = 2.2
     fuse_maha_k: float = 3.0
     use_dino_tiebreak: bool = False
-    extent_percentile: float = 75.0
+    extent_percentile: float = 50.0
+    move_min_m: float = 0.35
     fuse_iou: float = 0.15
     carry_gap_s: float = 8.0
     carry_min_m: float = 0.30
@@ -1463,7 +1475,7 @@ class UnifiedEyes:
                 continue
             best = None
             for earlier in pool:
-                if earlier is later or id(earlier) in used:
+                if earlier is later or id(earlier) in used or earlier.get("moved_events"):
                     continue
                 if not _same_carry_class(earlier.get("label"), later.get("label")):
                     continue
@@ -1508,22 +1520,33 @@ class UnifiedEyes:
             }]
 
     def _track_moved_event(self, tr: WorldObjectTrack, sigma_m: float) -> Optional[Dict[str, Any]]:
-        """One continuous 2D track moved only if a later pose held and the old place is empty."""
-        if len(tr.obs_xyz) < 2 * int(self.cfg.move_confirm_frames):
+        """MOVED only between two held rest poses. Carry frames do not set the gate."""
+        samples = list(tr.filt_history) if len(tr.filt_history) >= 2 * int(self.cfg.move_confirm_frames) else []
+        if not samples:
             return None
-        n = int(self.cfg.move_confirm_frames)
-        early, early_sig = robust_pose(tr.obs_xyz[: max(n, len(tr.obs_xyz) // 3)])
-        late, late_sig = robust_pose(tr.obs_xyz[-n:])
-        shift = float(np.linalg.norm(late - early))
-        gate = 3.0 * max(float(early_sig), float(late_sig), 0.04)
-        if shift <= gate:
+        segs = rest_segments(samples)
+        if len(segs) < 2:
+            return None
+        early = np.asarray(segs[0]["xyz"], dtype=np.float64).reshape(3)
+        late = np.asarray(segs[-1]["xyz"], dtype=np.float64).reshape(3)
+        shift_xz = float(np.linalg.norm((late - early)[[0, 2]]))
+        if shift_xz < float(self.cfg.move_min_m):
+            return None
+        early_pts = [p for t, p in samples if float(segs[0]["t0"]) - 1e-6 <= float(t) <= float(segs[0]["t1"]) + 1e-6]
+        late_pts = [p for t, p in samples if float(segs[-1]["t0"]) - 1e-6 <= float(t) <= float(segs[-1]["t1"]) + 1e-6]
+        _e, early_sig = robust_pose(early_pts or [early])
+        _l, late_sig = robust_pose(late_pts or [late])
+        if max(early_sig, late_sig) > float(self.cfg.move_min_m):
             return None
         for other in self.tracks.values():
             if other.obj_id == tr.obj_id or not other.obs_xyz:
                 continue
+            if normalize_class_label(other.label) != normalize_class_label(tr.label):
+                continue
             op, _ = robust_pose(other.obs_xyz)
-            if float(np.linalg.norm(op - early)) <= gate:
+            if float(np.linalg.norm((op - early)[[0, 2]])) <= float(self.cfg.move_min_m):
                 return None
+        shift = float(np.linalg.norm(late - early))
         return {
             "kind": "MOVED",
             "from_xyz": [round(float(x), 4) for x in early],
@@ -1535,7 +1558,7 @@ class UnifiedEyes:
     def _serialize_track(self, tr: WorldObjectTrack) -> Dict[str, Any]:
         pos, sig = robust_pose(tr.obs_xyz or [tr.kf.pos])
         vel = np.zeros(3, dtype=np.float64) if tr.is_static else tr.kf.vel
-        half = robust_extent(tr.obs_extent or [tr.half_extents], self.cfg.extent_percentile)
+        half = robust_extent(_trim_extent_outliers(tr.obs_extent or [tr.half_extents], self.cfg.size_outlier_ratio), self.cfg.extent_percentile)
         size = 2.0 * half
         pose, resting, segs, events = latest_rest_pose(tr.filt_history)
         moved = self._track_moved_event(tr, sig)

@@ -34,7 +34,11 @@ def replay_dump(path: str, space_id: int = 1) -> Dict[str, Any]:
                 continue
             half = 0.5 * np.asarray(dump["extent"][j], dtype=np.float64).reshape(3)
             emb = None
-            if dump["embedding"].ndim == 2 and dump["embedding"].shape[1] > 0:
+            if str(dump["label"][j]) == "person" and "person_signature" in dump and dump["person_signature"].ndim == 2 and dump["person_signature"].shape[1] > 0:
+                sig = np.asarray(dump["person_signature"][j], dtype=np.float64)
+                if float(np.linalg.norm(sig)) > 1e-6:
+                    emb = sig
+            if emb is None and dump["embedding"].ndim == 2 and dump["embedding"].shape[1] > 0:
                 emb = np.asarray(dump["embedding"][j], dtype=np.float64)
             dets.append(
                 Detection3D(

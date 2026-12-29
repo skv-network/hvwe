@@ -125,6 +125,79 @@ def test_mixed_person_and_object_embeddings(tmp_path: Path):
     assert out is not None and out.shape == (384,)
 
 
+def _emb(cos_to_first: float) -> np.ndarray:
+    v = np.zeros(8, dtype=np.float64)
+    v[0] = float(cos_to_first)
+    v[1] = float(np.sqrt(max(0.0, 1.0 - cos_to_first ** 2)))
+    return v
+
+
+def test_cross_session_092m_high_cosine_is_moved():
+    import sqlite3
+    from hvwe.deep_sleep import DeepSleepConsolidator, EpisodeData, EpisodeObject
+
+    conn = sqlite3.connect(":memory:")
+    ds = DeepSleepConsolidator(conn)
+    base = _emb(1.0)
+    near = _emb(0.78)
+    ep1 = EpisodeData("w1", 1, 1.0, [
+        EpisodeObject("kettle", np.array([0.0, 0.8, 1.0]), sigma_m=0.06, visual_emb=base),
+        EpisodeObject("table", np.array([1.5, 0.7, 1.2]), sigma_m=0.06, visual_emb=_emb(0.2)),
+    ], observed_bounds=([-1, 0, -1], [3, 2, 3]))
+    ep2 = EpisodeData("w2", 1, 2.0, [
+        EpisodeObject("kettle", np.array([0.92, 0.8, 1.0]), sigma_m=0.06, visual_emb=near),
+        EpisodeObject("table", np.array([1.5, 0.7, 1.2]), sigma_m=0.06, visual_emb=_emb(0.2)),
+    ], observed_bounds=([-1, 0, -1], [3, 2, 3]))
+    ds.consolidate_episode(ep1)
+    rep = ds.consolidate_episode(ep2)
+    moved = [a for a in rep.preserved_anomalies if a.get("kind") == "MOVED_LANDMARK"]
+    assert len(moved) == 1
+    assert moved[0]["label"] == "kettle"
+    assert abs(float(moved[0]["shift_m"]) - 0.92) < 0.02
+
+
+def test_cross_session_fallback_low_cosine_is_not_moved():
+    import sqlite3
+    from hvwe.deep_sleep import DeepSleepConsolidator, EpisodeData, EpisodeObject
+
+    conn = sqlite3.connect(":memory:")
+    ds = DeepSleepConsolidator(conn)
+    ep1 = EpisodeData("d1", 1, 1.0, [
+        EpisodeObject("desk", np.array([0.0, 0.7, 1.0]), sigma_m=0.06, visual_emb=_emb(1.0)),
+    ], observed_bounds=([-1, 0, -1], [3, 2, 3]))
+    ep2 = EpisodeData("d2", 1, 2.0, [
+        EpisodeObject("desk", np.array([1.2, 0.7, 1.0]), sigma_m=0.06, visual_emb=_emb(0.33)),
+    ], observed_bounds=([-1, 0, -1], [3, 2, 3]))
+    ds.consolidate_episode(ep1)
+    rep = ds.consolidate_episode(ep2)
+    assert not any(a.get("kind") == "MOVED_LANDMARK" for a in rep.preserved_anomalies)
+
+
+def test_rest_carry_rest_emits_moved_and_jitter_does_not():
+    R = np.eye(2)
+    T = np.array([0.0, 0.0, 1.5])
+
+    def run(path):
+        eyes = UnifiedEyes(config=UnifiedEyesConfig(fps=5.0, confirm_frames=3, confirm_prob=0.60, min_det_conf=0.20))
+        for i, xyz in enumerate(path):
+            eyes.step(FramePacket(
+                timestamp=i * 0.2,
+                detections=[Detection3D("kettle", np.asarray(xyz, dtype=np.float64), np.array([0.08, 0.10, 0.08]), 0.95, track_hint=1, uncertainty_m=0.05)],
+                camera_pose_world=(R, T),
+            ))
+        return [ev for obj in eyes.confirmed_objects() for ev in obj.get("moved_events") or []]
+
+    home = np.array([0.4, -0.3, 1.8])
+    carry = [home + np.array([0.47 * k / 4.0, 0.0, 0.0]) for k in range(1, 4)]
+    end = home + np.array([0.47, 0.0, 0.0])
+    moved = run([home] * 8 + carry + [end] * 8)
+    assert len(moved) == 1
+    assert float(moved[0]["shift_m"]) >= 0.35
+
+    jitter = [home + np.array([0.15 if i % 2 else 0.0, 0.0, 0.0]) for i in range(16)]
+    assert run(jitter) == []
+
+
 def test_carry_gap_emits_within_session_moved():
     eyes = UnifiedEyes(config=UnifiedEyesConfig(fps=5.0, confirm_frames=3, confirm_prob=0.60, min_det_conf=0.20))
     R = np.eye(2)

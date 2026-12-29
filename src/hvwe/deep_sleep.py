@@ -45,6 +45,7 @@ class DeepSleepConfig:
     moved_min_dist_m: float = 0.35
     moved_max_geom_dist_m: float = 3.5
     moved_visual_cos_thresh: float = 0.75
+    moved_fallback_cos_thresh: float = 0.55
     static_presence_thresh: float = 0.65
     static_stability_thresh: float = 0.70
     static_min_visits: int = 2
@@ -302,6 +303,15 @@ def _label_group(label: str) -> str:
 
 def _labels_compatible(a: str, b: str) -> bool:
     return _label_group(a) == _label_group(b)
+
+
+def _appearance_allows_move(lm: Any, obj: Any, thresh: float) -> bool:
+    """Require appearance agreement only when both sides carry an embedding."""
+    if lm.visual_emb is None or obj.visual_emb is None:
+        return True
+    if np.asarray(lm.visual_emb).shape != np.asarray(obj.visual_emb).shape:
+        return True
+    return _cosine_sim(lm.visual_emb, obj.visual_emb) >= float(thresh)
 
 
 def _aabb_iou_3d(
@@ -2723,15 +2733,56 @@ class DeepSleepConsolidator:
             for li, oi in hungarian(cost):
                 lm = existing[li]
                 obj = ep.objects[oi]
+                if not _labels_compatible(obj.label, lm.label):
+                    continue
                 dist = float(np.linalg.norm(obj.xyz - lm.xyz))
-                if dist <= cfg.max_match_dist_m:
+                comb_sigma = math.sqrt(lm.sigma_m ** 2 + obj.sigma_m ** 2)
+                static_tol = max(float(cfg.moved_min_dist_m), 3.0 * comb_sigma)
+                if dist < static_tol:
+                    pairs.append((li, oi))
+                elif (
+                    dist <= cfg.moved_max_geom_dist_m
+                    and _appearance_allows_move(lm, obj, cfg.moved_fallback_cos_thresh)
+                    and self._is_position_observed(lm.xyz, ep)
+                ):
                     pairs.append((li, oi))
 
+        moved_lms: set = set()
+        moved_objs: set = set()
+        preserved_anomalies: List[Dict[str, Any]] = []
         for li, oi in pairs:
             matched_lms.add(li)
             matched_objs.add(oi)
             lm = existing[li]
-            self._fuse_landmark(lm, ep.objects[oi], ts)
+            obj = ep.objects[oi]
+            dist = float(np.linalg.norm(obj.xyz - lm.xyz))
+            comb_sigma = math.sqrt(lm.sigma_m ** 2 + obj.sigma_m ** 2)
+            static_tol = max(float(cfg.moved_min_dist_m), 3.0 * comb_sigma)
+            if dist >= static_tol:
+                moved_lms.add(li)
+                moved_objs.add(oi)
+                old_xyz = lm.xyz.copy()
+                lm.xyz = obj.xyz.copy()
+                lm.sigma_m = max(cfg.sigma_min_m, float(obj.sigma_m))
+                lm.moved_count += 1
+                lm.visits_seen += 1
+                lm.last_seen_ts = ts
+                lm.status = "moved"
+                preserved_anomalies.append({
+                    "kind": "MOVED_LANDMARK",
+                    "landmark_id": lm.landmark_id,
+                    "label": lm.label,
+                    "from_xyz": [round(float(x), 4) for x in old_xyz],
+                    "to_xyz": [round(float(x), 4) for x in lm.xyz],
+                    "shift_m": round(dist, 4),
+                })
+                updated_delta[lm.landmark_id] = {
+                    "label": lm.label,
+                    "xyz": [round(float(x), 4) for x in lm.xyz],
+                    "moved": True,
+                }
+                continue
+            self._fuse_landmark(lm, obj, ts)
             merged_count += 1
             updated_delta[lm.landmark_id] = {
                 "label": lm.label,
@@ -2742,7 +2793,6 @@ class DeepSleepConsolidator:
         # 2. Displaced matching (MOVED_LANDMARK)
         unmatched_lms = [i for i in range(len(existing)) if i not in matched_lms]
         unmatched_objs = [j for j in range(len(ep.objects)) if j not in matched_objs]
-        preserved_anomalies: List[Dict[str, Any]] = []
 
         # 2a. Visual embedding matching first (cos >= 0.75)
         emb_pairs: List[Tuple[float, int, int]] = []
@@ -2762,8 +2812,6 @@ class DeepSleepConsolidator:
                     emb_pairs.append((-csim, li, oi))
         emb_pairs.sort(key=lambda x: x[0])
 
-        moved_lms: set = set()
-        moved_objs: set = set()
         for neg_sim, li, oi in emb_pairs:
             if li in moved_lms or oi in moved_objs:
                 continue
@@ -2829,6 +2877,8 @@ class DeepSleepConsolidator:
                         obj = ep.objects[oi]
                         dist = float(np.linalg.norm(obj.xyz - lm.xyz))
                         if not (cfg.moved_min_dist_m <= dist <= cfg.moved_max_geom_dist_m and self._is_position_observed(lm.xyz, ep)):
+                            continue
+                        if not _appearance_allows_move(lm, obj, cfg.moved_fallback_cos_thresh):
                             continue
                         if li in moved_lms or oi in moved_objs:
                             continue
