@@ -53,6 +53,38 @@ _FURNITURE_GROUPS = (
 )
 
 
+def _xz_footprint_gap(pos_a: np.ndarray, size_a: np.ndarray, pos_b: np.ndarray, size_b: np.ndarray) -> float:
+    a = np.asarray(pos_a, dtype=np.float64).reshape(3)
+    b = np.asarray(pos_b, dtype=np.float64).reshape(3)
+    sa = np.asarray(size_a, dtype=np.float64).reshape(3)
+    sb = np.asarray(size_b, dtype=np.float64).reshape(3)
+    gap = np.maximum(0.0, np.abs(a[[0, 2]] - b[[0, 2]]) - 0.5 * (sa[[0, 2]] + sb[[0, 2]]))
+    return float(np.linalg.norm(gap))
+
+
+def _xz_iou_track(pos_a: np.ndarray, size_a: np.ndarray, pos_b: np.ndarray, size_b: np.ndarray) -> float:
+    gap_free = _xz_footprint_gap(pos_a, size_a, pos_b, size_b)
+    if gap_free > 0.0:
+        return 0.0
+    a = np.asarray(pos_a, dtype=np.float64).reshape(3)
+    b = np.asarray(pos_b, dtype=np.float64).reshape(3)
+    sa = np.asarray(size_a, dtype=np.float64).reshape(3)
+    sb = np.asarray(size_b, dtype=np.float64).reshape(3)
+    lo = np.maximum(a[[0, 2]] - 0.5 * sa[[0, 2]], b[[0, 2]] - 0.5 * sb[[0, 2]])
+    hi = np.minimum(a[[0, 2]] + 0.5 * sa[[0, 2]], b[[0, 2]] + 0.5 * sb[[0, 2]])
+    inter = float(np.prod(np.maximum(0.0, hi - lo)))
+    area = float(sa[0] * sa[2] + sb[0] * sb[2] - inter)
+    return 0.0 if area <= 1e-9 else inter / area
+
+
+def _gap_had_motion(samples: Sequence[Tuple[float, np.ndarray]], early: Dict[str, Any], late: Dict[str, Any], tol: float) -> bool:
+    mid = [np.asarray(p, dtype=np.float64).reshape(3) for t, p in samples if float(early["t1"]) < float(t) < float(late["t0"])]
+    if len(mid) < 1:
+        return False
+    origin = np.asarray(early["xyz"], dtype=np.float64).reshape(3)
+    return any(float(np.linalg.norm((p - origin)[[0, 2]])) >= 0.5 * float(tol) for p in mid)
+
+
 def _cluster_appearance_ok(tr: WorldObjectTrack, early: Dict[str, Any], late: Dict[str, Any], thresh: float) -> bool:
     def _mean(seg: Dict[str, Any]) -> Optional[np.ndarray]:
         vecs = [
@@ -142,7 +174,13 @@ class UnifiedEyesConfig:
     extent_percentile: float = 50.0
     fuse_iou: float = 0.15
     fuse_max_m: float = 1.2
-    move_min_m: float = 0.30
+    fuse_gap_m: float = 0.45
+    fuse_appear_cos: float = 0.55
+    move_min_m: float = 0.32
+    move_floor_m: float = 0.32
+    move_size_frac: float = 0.55
+    move_iou_static: float = 0.25
+    move_p_stat_max: float = 0.85
     move_rest_min_s: float = 1.0
     move_rest_min_frames: int = 3
     move_appear_cos: float = 0.65
@@ -289,6 +327,8 @@ class WorldObjectTrack:
     imm_vel: Optional[np.ndarray] = None
     filt_history: List[Tuple[float, np.ndarray]] = field(default_factory=list)
     obs_emb: List[Tuple[float, np.ndarray]] = field(default_factory=list)
+    old_empty_hits: int = 0
+    watched_rest: Optional[np.ndarray] = None
     extent_hist: Deque[float] = field(default_factory=lambda: deque(maxlen=15))
     absence_hits: int = 0
     pending_move_from: Optional[np.ndarray] = None
@@ -390,6 +430,7 @@ class UnifiedEyes:
         self.dynamic_tracks: Dict[int, DynamicTrack] = {}
         self.retired_objects: List[Dict[str, Any]] = []
         self.camera_trajectory: List[Tuple[float, float, float, float, float]] = []
+        self._pose_history: List[Tuple[float, np.ndarray, np.ndarray, float]] = []
         self._next_obj_id: int = 1
         self._t_prev: Optional[float] = None
         self._last_pose_jump_rejected: bool = False
@@ -619,6 +660,14 @@ class UnifiedEyes:
         if z <= 0.35 or z >= self.cfg.max_depth_m * 0.95:
             return False
         return abs(float(c[0])) / z < self.fov_half_tan * 0.95
+
+    def _old_spot_in_view(self, pos_world: np.ndarray) -> bool:
+        """True if the current camera still sees the old rest pose."""
+        c = self.world_to_cam(pos_world)
+        z = float(c[2])
+        if z <= 0.35 or z >= self.cfg.max_depth_m * 0.95:
+            return False
+        return abs(float(c[0])) / z < self.fov_half_tan * 1.25
 
     def _in_reliable_frustum(self, pos_world: np.ndarray) -> bool:
         """Stricter frustum check (horizontal, vertical, and reliable depth range) for active free-space checks."""
@@ -1116,21 +1165,16 @@ class UnifiedEyes:
                 if keep.seen_frames & cand.seen_frames:
                     continue
                 k_pos, k_sig = robust_pose(keep.obs_xyz or [keep.kf.pos])
-                dist = float(np.linalg.norm(k_pos - c_pos))
-                sig = max(0.05, math.hypot(k_sig, c_sig))
-                iou = aabb_iou_3d(
+                gap = _xz_footprint_gap(
                     k_pos, 2.0 * keep.half_extents, c_pos, 2.0 * cand.half_extents
                 )
-                close = dist <= float(self.cfg.fuse_max_m) and (
-                    dist <= float(self.cfg.fuse_maha_k) * sig or iou >= float(self.cfg.fuse_iou)
-                )
+                close = gap <= float(self.cfg.fuse_gap_m)
                 if keep.essence_vector is not None and cand.essence_vector is not None:
                     a = np.asarray(keep.essence_vector, dtype=np.float64).reshape(-1)
                     b = np.asarray(cand.essence_vector, dtype=np.float64).reshape(-1)
                     if a.shape == b.shape:
                         denom = float(np.linalg.norm(a) * np.linalg.norm(b))
-                        # Appearance is a tie-breaker: refuse only a clear mismatch.
-                        if denom > 1e-9 and float(np.dot(a, b) / denom) < 0.45:
+                        if denom > 1e-9 and float(np.dot(a, b) / denom) < float(self.cfg.fuse_appear_cos):
                             close = False
                 if not close:
                     continue
@@ -1195,6 +1239,7 @@ class UnifiedEyes:
         self.camera_trajectory.append(
             (round(t, 3), round(float(cam_p[0]), 3), round(float(cam_p[1]), 3), round(float(cam_p[2]), 3), round(_yaw_from_r2(self.cam_R), 4))
         )
+        self._pose_history.append((float(t), self.cam_R.copy(), self.cam_T.copy(), float(self.cam_h)))
 
         # 3. Pre-filter detections, associate, then refresh kinematic p_stat / DynamicTrack
         dets = self._prepare_detections(packet.detections)
@@ -1366,6 +1411,20 @@ class UnifiedEyes:
                 if tr.pending_move_from is None:
                     tr.pending_move_t = float(tr.t_last_seen)
                 tr.pending_move_from = np.asarray(anchor, dtype=np.float64).reshape(3).copy()
+            segs = rest_segments(tr.filt_history)
+            if segs:
+                old = np.asarray(segs[0]["xyz"], dtype=np.float64).reshape(3)
+                if tr.watched_rest is None or float(np.linalg.norm(old - tr.watched_rest)) > 0.05:
+                    tr.watched_rest = old.copy()
+                    tr.old_empty_hits = 0
+                if self._old_spot_in_view(old):
+                    occupied_old = any(
+                        normalize_class_label(str(det.get("label", ""))) == normalize_class_label(tr.label)
+                        and float(np.linalg.norm(np.asarray(det["pos_w"]) - old)) <= max(0.35, 3.0 * float(det["sigma"]))
+                        for det in dets
+                    )
+                    if not occupied_old and float(np.linalg.norm((np.asarray(tr.kf.pos) - old)[[0, 2]])) >= float(self.cfg.move_floor_m):
+                        tr.old_empty_hits += 1
 
     def _adopt_confirmed_moves(self, t: float) -> None:
         """Move a static track only after its old pose stayed empty and a new pose persisted."""
@@ -1564,9 +1623,22 @@ class UnifiedEyes:
         late = np.asarray(segs[-1]["xyz"], dtype=np.float64).reshape(3)
         shift = float(np.linalg.norm(late - early))
         shift_xz = float(np.linalg.norm((late - early)[[0, 2]]))
-        if max(shift, shift_xz) < float(self.cfg.move_min_m):
+        size = 2.0 * np.asarray(tr.half_extents, dtype=np.float64).reshape(3)
+        width = float(max(size[0], size[2], 0.05))
+        static_tol = max(float(self.cfg.move_floor_m), float(self.cfg.move_size_frac) * width)
+        iou = _xz_iou_track(early, size, late, size)
+        if shift_xz < static_tol:
             return None
         if not _cluster_appearance_ok(tr, segs[0], segs[-1], float(self.cfg.move_appear_cos)):
+            return None
+        if int(tr.old_empty_hits) < int(self.cfg.move_confirm_frames):
+            return None
+        gap_s = float(segs[-1]["t0"]) - float(segs[0]["t1"])
+        if (
+            float(tr.p_stat) >= float(self.cfg.move_p_stat_max)
+            and not _gap_had_motion(samples, segs[0], segs[-1], static_tol)
+            and gap_s < 0.30
+        ):
             return None
         early_pts = [p for t, p in samples if float(segs[0]["t0"]) - 1e-6 <= float(t) <= float(segs[0]["t1"]) + 1e-6]
         late_pts = [p for t, p in samples if float(segs[-1]["t0"]) - 1e-6 <= float(t) <= float(segs[-1]["t1"]) + 1e-6]
@@ -1580,7 +1652,7 @@ class UnifiedEyes:
             if normalize_class_label(other.label) != normalize_class_label(tr.label):
                 continue
             op, _ = robust_pose(other.obs_xyz)
-            if float(np.linalg.norm((op - early)[[0, 2]])) <= float(self.cfg.move_min_m):
+            if float(np.linalg.norm((op - early)[[0, 2]])) <= static_tol:
                 return None
         shift = float(np.linalg.norm(late - early))
         return {

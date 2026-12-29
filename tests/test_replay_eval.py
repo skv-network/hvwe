@@ -234,7 +234,7 @@ def test_large_sigma_does_not_swallow_a_real_move():
     assert len(moved) == 1 and moved[0]["label"] == "kettle"
 
 
-def test_one_to_one_plant_move_survives_low_cosine():
+def test_low_cosine_one_to_one_is_not_a_move():
     import sqlite3
     from hvwe.deep_sleep import DeepSleepConsolidator, EpisodeData, EpisodeObject
 
@@ -255,7 +255,31 @@ def test_one_to_one_plant_move_survives_low_cosine():
     ], observed_bounds=([-2, 0, -1], [4, 2, 3]))
     ds.consolidate_episode(ep1)
     rep = ds.consolidate_episode(ep2)
-    assert any(a.get("kind") == "MOVED_LANDMARK" and a.get("label") == "potted plant" for a in rep.preserved_anomalies)
+    assert not any(a.get("kind") == "MOVED_LANDMARK" and a.get("label") == "potted plant" for a in rep.preserved_anomalies)
+
+
+def test_footprint_gate_moves_small_objects_and_holds_large_ones():
+    import sqlite3
+    from hvwe.deep_sleep import DeepSleepConsolidator, EpisodeData, EpisodeObject
+
+    def run(label, size, shift, cosine):
+        conn = sqlite3.connect(":memory:")
+        ds = DeepSleepConsolidator(conn)
+        anchors = [
+            EpisodeObject("table", np.array([2.4, 0.7, 1.6]), size=np.array([0.8, 0.7, 0.8]), sigma_m=0.06, visual_emb=_emb(0.1)),
+            EpisodeObject("chair", np.array([2.8, 0.5, 0.5]), sigma_m=0.06, visual_emb=_emb(0.2)),
+            EpisodeObject("lamp", np.array([-1.0, 0.6, 1.8]), sigma_m=0.06, visual_emb=_emb(0.3)),
+        ]
+        ep1 = EpisodeData("a", 1, 1.0, [EpisodeObject(label, np.array([0.0, 0.6, 1.0]), size=np.asarray(size), sigma_m=0.06, visual_emb=_emb(1.0)), *anchors], observed_bounds=([-2, 0, -1], [4, 2, 3]))
+        ep2 = EpisodeData("b", 1, 2.0, [EpisodeObject(label, np.array([shift, 0.6, 1.0]), size=np.asarray(size), sigma_m=0.06, visual_emb=_emb(cosine)), *anchors], observed_bounds=([-2, 0, -1], [4, 2, 3]))
+        ds.consolidate_episode(ep1)
+        rep = ds.consolidate_episode(ep2)
+        return any(a.get("kind") == "MOVED_LANDMARK" and a.get("label") == label for a in rep.preserved_anomalies)
+
+    assert run("box", [0.65, 0.45, 0.65], 0.50, 0.79)
+    assert run("kettle", [0.25, 0.28, 0.25], 0.887, 0.78)
+    assert not run("sofa", [1.57, 0.8, 0.9], 0.492, 0.80)
+    assert not run("cabinet", [1.30, 1.8, 0.6], 0.56, 0.80)
 
 
 def test_far_fragments_are_not_fused():

@@ -46,9 +46,9 @@ class DeepSleepConfig:
     moved_max_geom_dist_m: float = 3.5
     moved_visual_cos_thresh: float = 0.75
     moved_fallback_cos_thresh: float = 0.55
-    static_tol_min_m: float = 0.30
-    static_tol_max_m: float = 0.45
-    static_tol_sigma_k: float = 2.0
+    move_floor_m: float = 0.32
+    move_size_frac: float = 0.55
+    move_iou_static: float = 0.25
     moved_size_ratio_max: float = 1.8
     static_presence_thresh: float = 0.65
     static_stability_thresh: float = 0.70
@@ -314,8 +314,26 @@ def _xz_dist(a: np.ndarray, b: np.ndarray) -> float:
     return float(np.linalg.norm(d[[0, 2]]))
 
 
-def _static_tol(cfg: Any, combined_sigma: float) -> float:
-    return float(min(cfg.static_tol_max_m, max(cfg.static_tol_min_m, cfg.static_tol_sigma_k * float(combined_sigma))))
+def _horiz_width(size: Any) -> float:
+    s = np.asarray(size if size is not None else [0.4, 0.4, 0.4], dtype=np.float64).reshape(3)
+    return float(max(s[0], s[2], 0.05))
+
+
+def _static_tol(cfg: Any, combined_sigma: float, width_m: float = 0.0) -> float:
+    _ = combined_sigma
+    return float(max(cfg.move_floor_m, cfg.move_size_frac * float(width_m)))
+
+
+def _xz_iou(xyz_a: np.ndarray, size_a: Any, xyz_b: np.ndarray, size_b: Any) -> float:
+    a = np.asarray(xyz_a, dtype=np.float64).reshape(3)
+    b = np.asarray(xyz_b, dtype=np.float64).reshape(3)
+    sa = np.asarray(size_a if size_a is not None else [0.4, 0.4, 0.4], dtype=np.float64).reshape(3)
+    sb = np.asarray(size_b if size_b is not None else [0.4, 0.4, 0.4], dtype=np.float64).reshape(3)
+    lo = np.maximum(a[[0, 2]] - 0.5 * sa[[0, 2]], b[[0, 2]] - 0.5 * sb[[0, 2]])
+    hi = np.minimum(a[[0, 2]] + 0.5 * sa[[0, 2]], b[[0, 2]] + 0.5 * sb[[0, 2]])
+    inter = float(np.prod(np.maximum(0.0, hi - lo)))
+    area = float(sa[0] * sa[2] + sb[0] * sb[2] - inter)
+    return 0.0 if area <= 1e-9 else inter / area
 
 
 def _size_compatible(lm: Any, obj: Any, ratio_max: float) -> bool:
@@ -2757,9 +2775,10 @@ class DeepSleepConsolidator:
                 if not _labels_compatible(obj.label, lm.label):
                     continue
                 dist = _xz_dist(obj.xyz, lm.xyz)
-                comb_sigma = math.sqrt(lm.sigma_m ** 2 + obj.sigma_m ** 2)
-                static_tol = _static_tol(cfg, comb_sigma)
-                if dist < static_tol:
+                width = max(_horiz_width(lm.size), _horiz_width(obj.size))
+                static_tol = _static_tol(cfg, 0.0, width)
+                iou = _xz_iou(lm.xyz, lm.size, obj.xyz, obj.size)
+                if dist < static_tol or (iou > cfg.move_iou_static and dist < static_tol):
                     pairs.append((li, oi))
                 elif (
                     dist <= cfg.moved_max_geom_dist_m
@@ -2777,8 +2796,9 @@ class DeepSleepConsolidator:
             lm = existing[li]
             obj = ep.objects[oi]
             dist = _xz_dist(obj.xyz, lm.xyz)
-            comb_sigma = math.sqrt(lm.sigma_m ** 2 + obj.sigma_m ** 2)
-            static_tol = _static_tol(cfg, comb_sigma)
+            width = max(_horiz_width(lm.size), _horiz_width(obj.size))
+            static_tol = _static_tol(cfg, 0.0, width)
+            iou = _xz_iou(lm.xyz, lm.size, obj.xyz, obj.size)
             if dist >= static_tol:
                 moved_lms.add(li)
                 moved_objs.add(oi)
@@ -2897,17 +2917,14 @@ class DeepSleepConsolidator:
                         lm = existing[li]
                         obj = ep.objects[oi]
                         dist = _xz_dist(obj.xyz, lm.xyz)
-                        if not (cfg.moved_min_dist_m <= dist <= cfg.moved_max_geom_dist_m and self._is_position_observed(lm.xyz, ep)):
+                        width = max(_horiz_width(lm.size), _horiz_width(obj.size))
+                        static_tol = _static_tol(cfg, 0.0, width)
+                        iou = _xz_iou(lm.xyz, lm.size, obj.xyz, obj.size)
+                        if not (static_tol <= dist <= cfg.moved_max_geom_dist_m and self._is_position_observed(lm.xyz, ep)):
                             continue
-                        one_to_one = len(l_list) == 1 and len(o_list) == 1 and _size_compatible(lm, obj, cfg.moved_size_ratio_max)
-                        if not (_appearance_allows_move(lm, obj, cfg.moved_fallback_cos_thresh) or one_to_one):
+                        if not _appearance_allows_move(lm, obj, cfg.moved_fallback_cos_thresh):
                             continue
-                        if (
-                            lm.visual_emb is not None
-                            and obj.visual_emb is not None
-                            and _cosine_sim(lm.visual_emb, obj.visual_emb) < cfg.moved_fallback_cos_thresh
-                            and not one_to_one
-                        ):
+                        if lm.visual_emb is not None and obj.visual_emb is not None and _cosine_sim(lm.visual_emb, obj.visual_emb) < cfg.moved_fallback_cos_thresh:
                             continue
                         if li in moved_lms or oi in moved_objs:
                             continue
