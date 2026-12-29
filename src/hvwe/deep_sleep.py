@@ -46,6 +46,10 @@ class DeepSleepConfig:
     moved_max_geom_dist_m: float = 3.5
     moved_visual_cos_thresh: float = 0.75
     moved_fallback_cos_thresh: float = 0.55
+    static_tol_min_m: float = 0.30
+    static_tol_max_m: float = 0.45
+    static_tol_sigma_k: float = 2.0
+    moved_size_ratio_max: float = 1.8
     static_presence_thresh: float = 0.65
     static_stability_thresh: float = 0.70
     static_min_visits: int = 2
@@ -303,6 +307,23 @@ def _label_group(label: str) -> str:
 
 def _labels_compatible(a: str, b: str) -> bool:
     return _label_group(a) == _label_group(b)
+
+
+def _xz_dist(a: np.ndarray, b: np.ndarray) -> float:
+    d = np.asarray(a, dtype=np.float64).reshape(3) - np.asarray(b, dtype=np.float64).reshape(3)
+    return float(np.linalg.norm(d[[0, 2]]))
+
+
+def _static_tol(cfg: Any, combined_sigma: float) -> float:
+    return float(min(cfg.static_tol_max_m, max(cfg.static_tol_min_m, cfg.static_tol_sigma_k * float(combined_sigma))))
+
+
+def _size_compatible(lm: Any, obj: Any, ratio_max: float) -> bool:
+    a = float(np.max(np.asarray(getattr(lm, "size", [0.4, 0.4, 0.4]), dtype=np.float64)))
+    b = float(np.max(np.asarray(obj.size, dtype=np.float64)))
+    if a <= 1e-6 or b <= 1e-6:
+        return False
+    return max(a, b) / min(a, b) <= float(ratio_max)
 
 
 def _appearance_allows_move(lm: Any, obj: Any, thresh: float) -> bool:
@@ -2735,9 +2756,9 @@ class DeepSleepConsolidator:
                 obj = ep.objects[oi]
                 if not _labels_compatible(obj.label, lm.label):
                     continue
-                dist = float(np.linalg.norm(obj.xyz - lm.xyz))
+                dist = _xz_dist(obj.xyz, lm.xyz)
                 comb_sigma = math.sqrt(lm.sigma_m ** 2 + obj.sigma_m ** 2)
-                static_tol = max(float(cfg.moved_min_dist_m), 3.0 * comb_sigma)
+                static_tol = _static_tol(cfg, comb_sigma)
                 if dist < static_tol:
                     pairs.append((li, oi))
                 elif (
@@ -2755,9 +2776,9 @@ class DeepSleepConsolidator:
             matched_objs.add(oi)
             lm = existing[li]
             obj = ep.objects[oi]
-            dist = float(np.linalg.norm(obj.xyz - lm.xyz))
+            dist = _xz_dist(obj.xyz, lm.xyz)
             comb_sigma = math.sqrt(lm.sigma_m ** 2 + obj.sigma_m ** 2)
-            static_tol = max(float(cfg.moved_min_dist_m), 3.0 * comb_sigma)
+            static_tol = _static_tol(cfg, comb_sigma)
             if dist >= static_tol:
                 moved_lms.add(li)
                 moved_objs.add(oi)
@@ -2875,10 +2896,18 @@ class DeepSleepConsolidator:
                         oi = o_list[jj]
                         lm = existing[li]
                         obj = ep.objects[oi]
-                        dist = float(np.linalg.norm(obj.xyz - lm.xyz))
+                        dist = _xz_dist(obj.xyz, lm.xyz)
                         if not (cfg.moved_min_dist_m <= dist <= cfg.moved_max_geom_dist_m and self._is_position_observed(lm.xyz, ep)):
                             continue
-                        if not _appearance_allows_move(lm, obj, cfg.moved_fallback_cos_thresh):
+                        one_to_one = len(l_list) == 1 and len(o_list) == 1 and _size_compatible(lm, obj, cfg.moved_size_ratio_max)
+                        if not (_appearance_allows_move(lm, obj, cfg.moved_fallback_cos_thresh) or one_to_one):
+                            continue
+                        if (
+                            lm.visual_emb is not None
+                            and obj.visual_emb is not None
+                            and _cosine_sim(lm.visual_emb, obj.visual_emb) < cfg.moved_fallback_cos_thresh
+                            and not one_to_one
+                        ):
                             continue
                         if li in moved_lms or oi in moved_objs:
                             continue

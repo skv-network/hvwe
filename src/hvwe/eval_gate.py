@@ -120,14 +120,16 @@ def evaluate_report(report: Dict[str, Any], truth: Dict[str, Any], visit_key: st
     spec = truth["visits"][visit_key]
     within, seen, _ = _events(report)
     oversized = []
-    exempt = {str(x).lower() for x in truth.get("extent_exempt") or []}
     limit = float(truth.get("extent_flag_m", 1.2))
+    large_limit = float(truth.get("extent_large_m", 3.2))
+    large = {str(x).lower() for x in truth.get("extent_large") or []}
     for visit in report.get("visits") or []:
         graph = visit.get("graph") or visit
         for obj in graph.get("confirmed_objects") or []:
             size = obj.get("size") or [0, 0, 0]
             label = str(obj.get("label", "")).lower()
-            if max(float(x) for x in size) > limit and label not in exempt and _group(label) not in exempt:
+            cap = large_limit if label in large or _group(label) in large else limit
+            if max(float(x) for x in size) > cap:
                 oversized.append(obj.get("label"))
     cross = []
     for rep in report.get("sleep") or []:

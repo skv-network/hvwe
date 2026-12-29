@@ -53,6 +53,25 @@ _FURNITURE_GROUPS = (
 )
 
 
+def _cluster_appearance_ok(tr: WorldObjectTrack, early: Dict[str, Any], late: Dict[str, Any], thresh: float) -> bool:
+    def _mean(seg: Dict[str, Any]) -> Optional[np.ndarray]:
+        vecs = [
+            np.asarray(v, dtype=np.float64).reshape(-1)
+            for t, v in tr.obs_emb
+            if float(seg["t0"]) - 1e-6 <= float(t) <= float(seg["t1"]) + 1e-6
+        ]
+        if not vecs:
+            return None
+        m = np.mean(np.stack(vecs, axis=0), axis=0)
+        n = float(np.linalg.norm(m))
+        return None if n < 1e-9 else m / n
+
+    a, b = _mean(early), _mean(late)
+    if a is None or b is None or a.shape != b.shape:
+        return True
+    return float(np.dot(a, b)) >= float(thresh)
+
+
 def _trim_extent_outliers(extents: Sequence[np.ndarray], ratio: float) -> List[np.ndarray]:
     arr = [np.asarray(e, dtype=np.float64).reshape(3) for e in extents]
     if len(arr) < 3:
@@ -121,8 +140,13 @@ class UnifiedEyesConfig:
     fuse_maha_k: float = 3.0
     use_dino_tiebreak: bool = False
     extent_percentile: float = 50.0
-    move_min_m: float = 0.35
     fuse_iou: float = 0.15
+    fuse_max_m: float = 1.2
+    move_min_m: float = 0.30
+    move_rest_min_s: float = 1.0
+    move_rest_min_frames: int = 3
+    move_appear_cos: float = 0.65
+    move_static_p: float = 0.90
     carry_gap_s: float = 8.0
     carry_min_m: float = 0.30
     carry_max_m: float = 3.5
@@ -264,6 +288,7 @@ class WorldObjectTrack:
     imm_prev_pos: Optional[np.ndarray] = None
     imm_vel: Optional[np.ndarray] = None
     filt_history: List[Tuple[float, np.ndarray]] = field(default_factory=list)
+    obs_emb: List[Tuple[float, np.ndarray]] = field(default_factory=list)
     extent_hist: Deque[float] = field(default_factory=lambda: deque(maxlen=15))
     absence_hits: int = 0
     pending_move_from: Optional[np.ndarray] = None
@@ -887,6 +912,7 @@ class UnifiedEyes:
         tr.plausibility_ema = 0.7 * tr.plausibility_ema + 0.3 * det["plausibility"]
         if det["essence_vector"] is not None:
             tr.essence_vector = det["essence_vector"]
+            tr.obs_emb.append((float(t), np.asarray(det["essence_vector"], dtype=np.float64).reshape(-1).copy()))
 
         tr.label_votes[det["label"]] = tr.label_votes.get(det["label"], 0.0) + det["quality"]
         tr.hits += 1
@@ -1095,7 +1121,9 @@ class UnifiedEyes:
                 iou = aabb_iou_3d(
                     k_pos, 2.0 * keep.half_extents, c_pos, 2.0 * cand.half_extents
                 )
-                close = dist <= float(self.cfg.fuse_maha_k) * sig or iou >= float(self.cfg.fuse_iou)
+                close = dist <= float(self.cfg.fuse_max_m) and (
+                    dist <= float(self.cfg.fuse_maha_k) * sig or iou >= float(self.cfg.fuse_iou)
+                )
                 if keep.essence_vector is not None and cand.essence_vector is not None:
                     a = np.asarray(keep.essence_vector, dtype=np.float64).reshape(-1)
                     b = np.asarray(cand.essence_vector, dtype=np.float64).reshape(-1)
@@ -1355,7 +1383,8 @@ class UnifiedEyes:
                 born_after = tr.absence_start_t if tr.absence_start_t >= 0.0 else tr.pending_move_t
                 if cand.t_confirmed >= 0.0 and float(cand.t_confirmed) + 1e-6 < float(born_after):
                     continue
-                if float(np.linalg.norm(cand.kf.pos - tr.pending_move_from)) < 0.40:
+                shift = float(np.linalg.norm(cand.kf.pos - tr.pending_move_from))
+                if shift < 0.40 or shift > float(self.cfg.fuse_max_m):
                     continue
                 cands.append(cand)
             if len(cands) != 1:
@@ -1488,7 +1517,7 @@ class UnifiedEyes:
                 b = np.asarray(later.get("xyz") or later.get("held_xyz"), dtype=np.float64)
                 shift = float(np.linalg.norm(b - a))
                 gate = max(float(self.cfg.carry_min_m), 3.0 * max(float(earlier.get("sigma_m", 0.08)), float(later.get("sigma_m", 0.08))))
-                if shift < gate or shift > float(self.cfg.carry_max_m):
+                if shift < gate or shift > float(self.cfg.fuse_max_m):
                     continue
                 if not _appearance_ok(earlier.get("essence_vector"), later.get("essence_vector"), self.cfg.carry_appear_cos):
                     continue
@@ -1524,13 +1553,20 @@ class UnifiedEyes:
         samples = list(tr.filt_history) if len(tr.filt_history) >= 2 * int(self.cfg.move_confirm_frames) else []
         if not samples:
             return None
-        segs = rest_segments(samples)
+        segs = [
+            seg for seg in rest_segments(samples)
+            if int(seg.get("n", 0)) >= int(self.cfg.move_rest_min_frames)
+            or (float(seg["t1"]) - float(seg["t0"])) >= float(self.cfg.move_rest_min_s)
+        ]
         if len(segs) < 2:
             return None
         early = np.asarray(segs[0]["xyz"], dtype=np.float64).reshape(3)
         late = np.asarray(segs[-1]["xyz"], dtype=np.float64).reshape(3)
+        shift = float(np.linalg.norm(late - early))
         shift_xz = float(np.linalg.norm((late - early)[[0, 2]]))
-        if shift_xz < float(self.cfg.move_min_m):
+        if max(shift, shift_xz) < float(self.cfg.move_min_m):
+            return None
+        if not _cluster_appearance_ok(tr, segs[0], segs[-1], float(self.cfg.move_appear_cos)):
             return None
         early_pts = [p for t, p in samples if float(segs[0]["t0"]) - 1e-6 <= float(t) <= float(segs[0]["t1"]) + 1e-6]
         late_pts = [p for t, p in samples if float(segs[-1]["t0"]) - 1e-6 <= float(t) <= float(segs[-1]["t1"]) + 1e-6]

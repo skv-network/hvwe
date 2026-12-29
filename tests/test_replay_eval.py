@@ -198,6 +198,100 @@ def test_rest_carry_rest_emits_moved_and_jitter_does_not():
     assert run(jitter) == []
 
 
+def test_vertical_offset_is_not_a_cross_session_move():
+    import sqlite3
+    from hvwe.deep_sleep import DeepSleepConsolidator, EpisodeData, EpisodeObject
+
+    conn = sqlite3.connect(":memory:")
+    ds = DeepSleepConsolidator(conn)
+    ep1 = EpisodeData("t1", 1, 1.0, [
+        EpisodeObject("trash can", np.array([0.0, 0.4, 1.0]), sigma_m=0.40),
+    ], observed_bounds=([-1, 0, -1], [3, 2, 3]))
+    ep2 = EpisodeData("t2", 1, 2.0, [
+        EpisodeObject("trash can", np.array([0.05, 0.68, 1.0]), sigma_m=0.40),
+    ], observed_bounds=([-1, 0, -1], [3, 2, 3]))
+    ds.consolidate_episode(ep1)
+    rep = ds.consolidate_episode(ep2)
+    assert not any(a.get("kind") == "MOVED_LANDMARK" for a in rep.preserved_anomalies)
+
+
+def test_large_sigma_does_not_swallow_a_real_move():
+    import sqlite3
+    from hvwe.deep_sleep import DeepSleepConsolidator, EpisodeData, EpisodeObject
+
+    conn = sqlite3.connect(":memory:")
+    ds = DeepSleepConsolidator(conn)
+    emb = _emb(1.0)
+    ep1 = EpisodeData("k1", 1, 1.0, [
+        EpisodeObject("kettle", np.array([0.0, 0.8, 1.0]), sigma_m=0.70, visual_emb=emb),
+    ], observed_bounds=([-1, 0, -1], [3, 2, 3]))
+    ep2 = EpisodeData("k2", 1, 2.0, [
+        EpisodeObject("kettle", np.array([0.92, 0.8, 1.0]), sigma_m=0.70, visual_emb=_emb(0.78)),
+    ], observed_bounds=([-1, 0, -1], [3, 2, 3]))
+    ds.consolidate_episode(ep1)
+    rep = ds.consolidate_episode(ep2)
+    moved = [a for a in rep.preserved_anomalies if a.get("kind") == "MOVED_LANDMARK"]
+    assert len(moved) == 1 and moved[0]["label"] == "kettle"
+
+
+def test_one_to_one_plant_move_survives_low_cosine():
+    import sqlite3
+    from hvwe.deep_sleep import DeepSleepConsolidator, EpisodeData, EpisodeObject
+
+    conn = sqlite3.connect(":memory:")
+    ds = DeepSleepConsolidator(conn)
+    size = np.array([0.4, 1.3, 0.4])
+    ep1 = EpisodeData("p1", 1, 1.0, [
+        EpisodeObject("potted plant", np.array([0.0, 0.7, 1.0]), size=size, sigma_m=0.08, visual_emb=_emb(1.0)),
+        EpisodeObject("table", np.array([2.2, 0.7, 1.4]), sigma_m=0.08, visual_emb=_emb(0.1)),
+        EpisodeObject("chair", np.array([2.6, 0.5, 0.6]), sigma_m=0.08, visual_emb=_emb(0.2)),
+        EpisodeObject("sofa", np.array([-0.8, 0.5, 2.0]), sigma_m=0.08, visual_emb=_emb(0.3)),
+    ], observed_bounds=([-2, 0, -1], [4, 2, 3]))
+    ep2 = EpisodeData("p2", 1, 2.0, [
+        EpisodeObject("potted plant", np.array([1.57, 0.7, 1.0]), size=size, sigma_m=0.08, visual_emb=_emb(0.35)),
+        EpisodeObject("table", np.array([2.2, 0.7, 1.4]), sigma_m=0.08, visual_emb=_emb(0.1)),
+        EpisodeObject("chair", np.array([2.6, 0.5, 0.6]), sigma_m=0.08, visual_emb=_emb(0.2)),
+        EpisodeObject("sofa", np.array([-0.8, 0.5, 2.0]), sigma_m=0.08, visual_emb=_emb(0.3)),
+    ], observed_bounds=([-2, 0, -1], [4, 2, 3]))
+    ds.consolidate_episode(ep1)
+    rep = ds.consolidate_episode(ep2)
+    assert any(a.get("kind") == "MOVED_LANDMARK" and a.get("label") == "potted plant" for a in rep.preserved_anomalies)
+
+
+def test_far_fragments_are_not_fused():
+    eyes = UnifiedEyes(config=UnifiedEyesConfig(fps=5.0, confirm_frames=3, confirm_prob=0.60, min_det_conf=0.20))
+    R = np.eye(2)
+    T = np.array([0.0, 0.0, 1.5])
+    for i in range(6):
+        eyes.step(FramePacket(timestamp=i * 0.2, detections=[
+            Detection3D("tv", np.array([0.2, -0.2, 1.6]), np.array([0.3, 0.2, 0.1]), 0.95, track_hint=1, uncertainty_m=0.05),
+        ], camera_pose_world=(R, T)))
+    for i in range(6, 12):
+        eyes.step(FramePacket(timestamp=i * 0.2, detections=[
+            Detection3D("tv", np.array([3.4, -0.2, 1.6]), np.array([0.3, 0.2, 0.1]), 0.95, track_hint=2, uncertainty_m=0.05),
+        ], camera_pose_world=(R, T)))
+    tvs = [o for o in eyes.confirmed_objects() if o["label"] == "tv"]
+    assert len(tvs) == 2
+    assert all(not o.get("moved_events") for o in tvs)
+
+
+def test_cabinet_under_large_furniture_bound_is_not_oversized():
+    truth = load_truth(str(Path(__file__).resolve().parents[1] / "eval" / "ground_truth.yaml"))
+    report = {
+        "visits": [{"graph": {"confirmed_objects": [
+            {"label": "cabinet", "size": [1.1, 2.0, 0.6], "moved_events": []},
+            {"label": "laptop", "size": [0.4, 0.3, 0.4], "moved_events": []},
+        ]}}],
+        "sleep": [{"preserved_anomalies": [
+            {"kind": "MOVED_LANDMARK", "label": "dining table"},
+            {"kind": "MOVED_LANDMARK", "label": "potted plant"},
+        ]}],
+    }
+    result = evaluate_report(report, truth, "sc_k1_to_sc_k2")
+    assert result["passed"]
+    assert result["oversized"] == []
+
+
 def test_carry_gap_emits_within_session_moved():
     eyes = UnifiedEyes(config=UnifiedEyesConfig(fps=5.0, confirm_frames=3, confirm_prob=0.60, min_det_conf=0.20))
     R = np.eye(2)

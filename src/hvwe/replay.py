@@ -14,7 +14,10 @@ from .unified_eyes import Detection3D, FramePacket, UnifiedEyes, UnifiedEyesConf
 
 def replay_dump(path: str, space_id: int = 1) -> Dict[str, Any]:
     dump = read_observation_dump(path)
-    eyes = UnifiedEyes(config=UnifiedEyesConfig(fps=5.0, confirm_frames=3, confirm_prob=0.60, min_det_conf=0.18))
+    eyes = UnifiedEyes(config=UnifiedEyesConfig(fps=5.0, confirm_frames=3, confirm_prob=0.65, min_det_conf=0.18))
+    saved_early = dumped_structure(dump)
+    if saved_early is not None and saved_early.get("floor_y_world") is not None:
+        eyes.structure.ground_y = float(saved_early["floor_y_world"])
     surfaces = surfaces_by_time(dump)
     n = int(len(dump["t"]))
     order = np.argsort(dump["t"], kind="stable")
@@ -62,6 +65,10 @@ def replay_dump(path: str, space_id: int = 1) -> Dict[str, Any]:
             pose_R = cam_R.reshape(2, 2) if cam_R.size == 4 else np.eye(2)
             pose = (pose_R, np.array([float(cam_T[0]), float(cam_T[1]), cam_h]))
         surf = surfaces.get(round(float(t), 6))
+        if surf is None and surfaces:
+            nearest = min(surfaces, key=lambda st: abs(float(st) - float(t)))
+            if abs(float(nearest) - float(t)) <= 1e-3:
+                surf = surfaces[nearest]
         eyes.step(FramePacket(
             timestamp=t,
             detections=dets,

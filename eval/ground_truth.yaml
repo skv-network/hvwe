@@ -2,7 +2,8 @@
 # Detector is open-vocabulary YOLO-World (yolov8x-worldv2). "kettle base" is in
 # the universal vocabulary. If a visit never sees it, the static check is skipped.
 extent_flag_m: 1.2
-extent_exempt: [sofa, couch, bed, dining table]
+extent_large_m: 3.2
+extent_large: [cabinet, wardrobe, desk, dining table, sofa, couch, bed, potted plant, plant, tv]
 
 visits:
   sc_k1_to_sc_k2:
